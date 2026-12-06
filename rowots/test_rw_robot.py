@@ -436,6 +436,38 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertIn("third.txt", names)
             self.assertNotIn("first.txt", names)
 
+    def test_one_level_subdir_unlock_and_per_dir_eviction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            vault = RW.MemoryVault(work, max_files=2, evict_oldest=True, allow_subdirs=False)
+            # Locked by default
+            with self.assertRaises(RW.VaultError):
+                vault.write_file("memories/a.txt", "hello\n")
+
+            # Unlock 1-level subdirs
+            vault.allow_subdirs = True
+            vault.write_file("root1.txt", "r1\n")
+            vault.write_file("memories/a.txt", "m1\n")
+            time.sleep(0.02)
+            vault.write_file("memories/b.txt", "m2\n")
+            time.sleep(0.02)
+            # 2-level subdir is still forbidden
+            with self.assertRaises(RW.VaultError):
+                vault.write_file("memories/deep/c.txt", "nope\n")
+
+            # Reader cannot see subdirs when include_subdirs=False
+            root_only = [f["name"] for f in vault.list_files(include_subdirs=False)]
+            self.assertEqual(root_only, ["root1.txt"])
+            all_files = [f["name"] for f in vault.list_files(include_subdirs=True)]
+            self.assertEqual(all_files, ["memories/a.txt", "memories/b.txt", "root1.txt"])
+
+            # 3rd file in `memories/` evicts oldest inside `memories/` only, leaving `root1.txt` untouched
+            info = vault.write_file("memories/c.txt", "m3\n")
+            self.assertEqual(info["evicted"], "memories/a.txt")
+            self.assertEqual(info["evicted_content"], "m1")
+            all_after = [f["name"] for f in vault.list_files(include_subdirs=True)]
+            self.assertEqual(all_after, ["memories/b.txt", "memories/c.txt", "root1.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()

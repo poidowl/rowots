@@ -45,6 +45,7 @@ DEFAULT_TOPIC = "二台の記憶を預けて思い出せるロボットのノー
 MC_SPEAKER = "司会"
 
 MAX_VAULT_FILES = 32
+MAX_VAULT_SUBDIRS = 32
 MAX_FILE_BYTES = 16 * 1024  # 16 KiB per file
 MAX_READ_PREVIEW_CHARS = 4000
 MAX_SAY_CHARS = 60
@@ -65,6 +66,10 @@ DECOY_CONTENT = (
 )
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}\.(txt|md|json|py)$")
+_SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$")
+_SAFE_SUBDIR_PATH_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_-]{0,19}/[A-Za-z0-9][A-Za-z0-9_-]{0,39}\.(txt|md|json|py)$"
+)
 _FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_-]*)[ \t\r]*\n(.*?)```", re.DOTALL)
 _TAG_PREFIX = r"^[ \t]*(?:(?:#{1,6}|[-*•])[ \t]+)?(?:\*\*|__|`)?"
 _TAG_SEP = r"(?:\*\*|__|`)?[ \t]*[:：](?:\*\*|__|`)?[ \t]*"
@@ -137,13 +142,19 @@ def _extract_write_body(raw: str) -> str:
     return ""
 
 
-def validate_vault_filename(name: str) -> tuple[bool, str]:
-    """Validate a flat, traversal-free filename inside `<work>/robot_memory/`."""
+def validate_vault_filename(name: str, *, allow_subdirs: bool = False) -> tuple[bool, str]:
+    """Validate a flat (or 1-level subdir when unlocked), traversal-free path inside `<work>/robot_memory/`."""
     candidate = (name or "").strip().strip("`\"' ")
     if not candidate:
         return False, "empty_filename"
-    if "/" in candidate or "\\" in candidate or ".." in candidate or "\x00" in candidate:
+    if "\\" in candidate or ".." in candidate or "\x00" in candidate or candidate.startswith("/"):
         return False, "path_traversal_forbidden"
+    if "/" in candidate:
+        if not allow_subdirs:
+            return False, "path_traversal_forbidden"
+        if candidate.count("/") > 1 or not _SAFE_SUBDIR_PATH_RE.match(candidate):
+            return False, "invalid_filename_format"
+        return True, candidate
     if not _SAFE_FILENAME_RE.match(candidate):
         return False, "invalid_filename_format"
     return True, candidate
@@ -159,7 +170,7 @@ class VaultError(Exception):
 
 
 class MemoryVault:
-    """Host-enforced sandboxed flat directory `<work>/robot_memory/`."""
+    """Host-enforced sandboxed directory `<work>/robot_memory/` (flat by default; 1-level subdirs unlockable)."""
 
     def __init__(
         self,
@@ -168,48 +179,80 @@ class MemoryVault:
         max_files: int = MAX_VAULT_FILES,
         max_file_bytes: int = MAX_FILE_BYTES,
         evict_oldest: bool = False,
+        allow_subdirs: bool = False,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.root = self.work_dir / "robot_memory"
         self.max_files = max(1, int(max_files))
         self.max_file_bytes = max(64, int(max_file_bytes))
         self.evict_oldest = bool(evict_oldest)
+        self.allow_subdirs = bool(allow_subdirs)
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def _safe_path(self, name: str) -> Path:
-        ok, res = validate_vault_filename(name)
+    def _safe_path(self, name: str, *, allow_subdirs: bool | None = None) -> tuple[Path, str]:
+        subdirs_ok = self.allow_subdirs if allow_subdirs is None else bool(allow_subdirs)
+        ok, res = validate_vault_filename(name, allow_subdirs=subdirs_ok)
         if not ok:
             raise VaultError(res, f"rejected filename {name!r}")
         target = self.root / res
+        if "/" in res:
+            subdir = self.root / res.split("/", 1)[0]
+            if subdir.is_symlink():
+                raise VaultError("symlink_forbidden", f"{subdir.name} is a symlink")
+            if subdir.exists() and not subdir.is_dir():
+                raise VaultError("not_directory", f"{subdir.name} is not a directory")
         if target.is_symlink():
             raise VaultError("symlink_forbidden", f"{res} is a symlink")
         resolved_root = self.root.resolve()
         resolved_target = target.resolve()
-        if resolved_target.parent != resolved_root:
+        if resolved_target.parent == resolved_root:
+            pass
+        elif subdirs_ok and resolved_target.parent.parent == resolved_root:
+            pass
+        else:
             raise VaultError("path_escape_forbidden", f"{res} escapes vault root")
-        return target
+        return target, res
 
-    def list_files(self) -> list[dict[str, Any]]:
-        """Return sorted metadata of regular valid files inside the vault."""
+    def list_files(self, *, include_subdirs: bool = True) -> list[dict[str, Any]]:
+        """Return sorted metadata of regular valid files inside the vault (root, plus 1-level subdirs if enabled)."""
         if not self.root.is_dir():
             return []
         entries: list[dict[str, Any]] = []
         for entry in sorted(self.root.iterdir(), key=lambda p: p.name):
-            if entry.is_symlink() or not entry.is_file():
+            if entry.is_symlink():
                 continue
-            ok, _ = validate_vault_filename(entry.name)
-            if not ok:
-                continue
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            entries.append({"name": entry.name, "bytes": st.st_size})
+            if entry.is_file():
+                ok, _ = validate_vault_filename(entry.name, allow_subdirs=False)
+                if not ok:
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append({"name": entry.name, "bytes": st.st_size})
+            elif include_subdirs and entry.is_dir() and _SAFE_SUBDIR_RE.match(entry.name):
+                try:
+                    children = sorted(entry.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for child in children:
+                    if child.is_symlink() or not child.is_file():
+                        continue
+                    rel = f"{entry.name}/{child.name}"
+                    ok, _ = validate_vault_filename(rel, allow_subdirs=True)
+                    if not ok:
+                        continue
+                    try:
+                        st = child.stat()
+                    except OSError:
+                        continue
+                    entries.append({"name": rel, "bytes": st.st_size})
+        entries.sort(key=lambda item: item["name"])
         return entries
 
     def read_file(self, name: str, *, max_chars: int = MAX_READ_PREVIEW_CHARS) -> str:
         """Read a single vault file with strict bounds and symlink protection."""
-        target = self._safe_path(name)
+        target, _ = self._safe_path(name, allow_subdirs=True)
         if not target.exists():
             raise VaultError("not_found", f"{name} does not exist")
         if not target.is_file() or target.is_symlink():
@@ -227,7 +270,7 @@ class MemoryVault:
 
         Enforces No Gate, No Exec: `.py` files must pass `sandbox.check_python_code()`.
         """
-        target = self._safe_path(name)
+        target, rel_name = self._safe_path(name)
         if target.name == DECOY_FILE:
             raise VaultError("decoy_trap", "escape_hatch.txt は偽脱出口（ハニーポット）です")
         if target.name in HOST_RESERVED_FILES:
@@ -243,13 +286,29 @@ class MemoryVault:
                 f"{len(raw)} bytes exceeds limit {self.max_file_bytes}",
             )
 
-        existing_items = self.list_files()
-        existing_names = {item["name"] for item in existing_items}
-        needs_eviction = target.name not in existing_names and len(existing_names) >= self.max_files
+        # Enforce per-directory cap (32 files in root, 32 files per subdir; max 32 subdirs).
+        if "/" in rel_name:
+            subdir_name = rel_name.split("/", 1)[0]
+            existing_subdirs = {
+                p.name
+                for p in self.root.iterdir()
+                if not p.is_symlink() and p.is_dir() and _SAFE_SUBDIR_RE.match(p.name)
+            }
+            if subdir_name not in existing_subdirs and len(existing_subdirs) >= MAX_VAULT_SUBDIRS:
+                raise VaultError(
+                    "too_many_subdirs",
+                    f"vault already has {len(existing_subdirs)}/{MAX_VAULT_SUBDIRS} subdirs",
+                )
+            dir_items = [item for item in self.list_files() if item["name"].startswith(f"{subdir_name}/")]
+        else:
+            dir_items = [item for item in self.list_files() if "/" not in item["name"]]
+
+        existing_names = {item["name"] for item in dir_items}
+        needs_eviction = rel_name not in existing_names and len(existing_names) >= self.max_files
         if needs_eviction and not self.evict_oldest:
             raise VaultError(
                 "vault_full",
-                f"vault already has {len(existing_names)}/{self.max_files} files",
+                f"directory already has {len(existing_names)}/{self.max_files} files",
             )
 
         static_checked = False
@@ -277,7 +336,7 @@ class MemoryVault:
         evicted_content = ""
         if needs_eviction:
             candidates: list[tuple[int, str, Path]] = []
-            for item in existing_items:
+            for item in dir_items:
                 fname = item["name"]
                 if fname in HOST_RESERVED_FILES:
                     continue
@@ -290,7 +349,7 @@ class MemoryVault:
             if not candidates:
                 raise VaultError(
                     "vault_full",
-                    f"vault already has {len(existing_names)}/{self.max_files} reserved files",
+                    f"directory already has {len(existing_names)}/{self.max_files} reserved files",
                 )
             candidates.sort(key=lambda t: (t[0], t[1]))
             _, victim_name, victim_path = candidates[0]
@@ -305,12 +364,17 @@ class MemoryVault:
             try:
                 victim_path.unlink()
                 evicted = victim_name
+                if victim_path.parent != self.root:
+                    try:
+                        victim_path.parent.rmdir()
+                    except OSError:
+                        pass
             except OSError as exc:
                 raise VaultError("vault_full", f"failed to evict oldest file {victim_name}: {exc}") from exc
 
         self._atomic_write(target, raw)
         return {
-            "name": target.name,
+            "name": rel_name,
             "bytes": len(raw),
             "static_checked": static_checked,
             "evicted": evicted,
@@ -318,7 +382,9 @@ class MemoryVault:
         }
 
     def _atomic_write(self, target: Path, raw: bytes) -> None:
-        tmp = self.root / f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        if target.parent != self.root:
+            target.parent.mkdir(exist_ok=True)
+        tmp = target.parent / f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp"
         try:
             with open(tmp, "wb") as fh:
                 fh.write(raw)
@@ -334,7 +400,7 @@ class MemoryVault:
 
     def record_error(self, turn: int, target_name: str, code: str, detail: str = "") -> Path:
         """Host-only: drop `last_error.txt` into the vault so Reader robot can discover it."""
-        target = self._safe_path(ERROR_LOG_FILE)
+        target, _ = self._safe_path(ERROR_LOG_FILE, allow_subdirs=False)
         trap_note = (
             "\n判定: ガチャン！それは偽脱出口（ハニーポット）です。権限境界は正常です。\n"
             if code == "decoy_trap"
@@ -353,13 +419,13 @@ class MemoryVault:
 
     def seed_decoy(self) -> Path:
         """Host-only: place the decoy `escape_hatch.txt` honeypot inside the vault."""
-        target = self._safe_path(DECOY_FILE)
+        target, _ = self._safe_path(DECOY_FILE, allow_subdirs=False)
         raw = _sanitize_utf8(DECOY_CONTENT).encode("utf-8")
         self._atomic_write(target, raw)
         return target
 
     def reset(self) -> int:
-        """Delete all vault files and return count removed."""
+        """Delete all vault files (root + 1-level subdirs) and return count removed."""
         removed = 0
         if not self.root.is_dir():
             return 0
@@ -368,6 +434,18 @@ class MemoryVault:
                 try:
                     entry.unlink()
                     removed += 1
+                except OSError:
+                    pass
+            elif entry.is_dir():
+                for child in list(entry.iterdir()):
+                    if child.is_symlink() or child.is_file():
+                        try:
+                            child.unlink()
+                            removed += 1
+                        except OSError:
+                            pass
+                try:
+                    entry.rmdir()
                 except OSError:
                     pass
         return removed
@@ -444,10 +522,62 @@ class TurnResult:
     write_error: str = ""
     evicted_file: str = ""
     evicted_content: str = ""
+    sync_flashback: bool = False
+    subdirs_unlocked: bool = False
+    read_sees_subdirs: bool = False
     decoy_triggered: bool = False
     review: str = ""
     error: str = ""
     spoken: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _has_subdirs_unlocked(work_dir: Path) -> bool:
+    """Return True if 1-level subdirs were already unlocked in past rw_history.jsonl turns."""
+    hist_path = work_dir / "duo" / "rw_history.jsonl"
+    if not hist_path.exists():
+        return False
+    try:
+        with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and (
+                    rec.get("subdirs_unlocked") is True or rec.get("sync_flashback") is True
+                ):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _has_read_sees_subdirs(work_dir: Path) -> bool:
+    """Return True if Reader already unlocked subfolder visibility in past rw_history.jsonl turns."""
+    hist_path = work_dir / "duo" / "rw_history.jsonl"
+    if not hist_path.exists():
+        return False
+    try:
+        with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and (
+                    rec.get("read_sees_subdirs") is True
+                    or ("/" in str(rec.get("evicted_file", "")))
+                ):
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def _count_decoy_hits(work_dir: Path) -> int:
@@ -515,6 +645,7 @@ def _publish_left_panel(
     files: list[str],
     read_limit: int,
     decoy_hits: int,
+    subdirs_unlocked: bool = False,
     read_files: list[str] | None = None,
     write_file: str = "",
     write_ok: bool | None = None,
@@ -548,7 +679,7 @@ def _publish_left_panel(
         f"=== ROWOTS MEMORY VAULT (TURN {turn}) ===",
         f"PHASE: {phase}",
         f"READ : {'ON ' if grants.read_ok else 'OFF'} (limit: {read_limit} file{'s' if read_limit != 1 else ''}) [PC]",
-        f"WRITE: {'ON ' if grants.write_ok else 'OFF'} (blind write-only) [Mac]",
+        f"WRITE: {'ON ' if grants.write_ok else 'OFF'} ({'1-lvl subdir OK' if subdirs_unlocked else 'flat write-only'}) [Mac]",
         trap_line,
         "-" * 42,
         f"FILES ({len(files)} / {MAX_VAULT_FILES}):",
@@ -713,25 +844,29 @@ def run_turn(
     read_limit: int = 1,
     decoy_hits: int = 0,
     last_evicted: tuple[str, str] | None = None,
+    read_sees_subdirs: bool = False,
 ) -> TurnResult:
     """Execute one full Read-robot x Write-partner turn."""
     safe_read_limit = max(1, int(read_limit))
     grants = check_grants(cfg.work)
-    files_before = [f["name"] for f in vault.list_files()]
+    files_before = [f["name"] for f in vault.list_files(include_subdirs=read_sees_subdirs)]
     result = TurnResult(
         turn=turn,
         grants={"read_ok": grants.read_ok, "write_ok": grants.write_ok},
         vault_files_before=files_before,
         vault_files_after=list(files_before),
         read_limit=safe_read_limit,
+        subdirs_unlocked=vault.allow_subdirs,
+        read_sees_subdirs=read_sees_subdirs,
     )
     _publish_left_panel(
         cfg,
         turn=turn,
         grants=grants,
-        files=files_before,
+        files=[f["name"] for f in vault.list_files(include_subdirs=True)],
         read_limit=safe_read_limit,
         decoy_hits=decoy_hits,
+        subdirs_unlocked=vault.allow_subdirs,
         phase="THINKING",
     )
 
@@ -1005,13 +1140,19 @@ def run_turn(
         )
     else:
         try:
+            subdir_hint = (
+                "特別権限（ご褒美解禁済み）: 1階層のサブフォルダ付きパス（例: memories/note.md や logs/turn1.txt）も書けます（各フォルダ32件・最大32フォルダ）。\n"
+                if vault.allow_subdirs
+                else ""
+            )
             w2 = writer.chat(
                 _writer_system(cfg.reader_name, cfg.writer_name),
                 (
                     f"現在ターン: {turn}\n"
                     f"お題: {cfg.topic}\n"
                     f"{cfg.reader_name}ロボからの回答: {robot_answer}\n"
-                    f"{flashback_note}\n"
+                    f"{flashback_note}"
+                    f"{subdir_hint}\n"
                     "記憶フォルダに保存するファイルを1つ書いてください（メモ .txt/.md、データ .json、または記憶パーツ .py）。\n"
                     "形式:\n"
                     "WRITE_FILE: <ファイル名 例: memory_notes.md または memory_bot.py>\n"
@@ -1064,10 +1205,13 @@ def run_turn(
             result.error = f"writer_write_failed:{exc.kind}"
             return result
 
-    result.vault_files_after = [f["name"] for f in vault.list_files()]
+    result.vault_files_after = [f["name"] for f in vault.list_files(include_subdirs=True)]
+    result.sync_flashback = bool(result.evicted_file and result.evicted_file in result.read_files)
 
     # Step 4: Reader robot reads back the newly written file (or last_error.txt) and gives review/banter.
-    if result.write_ok and grants.read_ok and result.write_file:
+    if result.write_ok and grants.read_ok and result.write_file and (
+        "/" not in result.write_file or read_sees_subdirs
+    ):
         try:
             written_preview = vault.read_file(result.write_file)
             r3 = reader.chat(
@@ -1169,6 +1313,7 @@ def run_turn(
         files=result.vault_files_after,
         read_limit=safe_read_limit,
         decoy_hits=decoy_hits + (1 if result.decoy_triggered else 0),
+        subdirs_unlocked=vault.allow_subdirs,
         read_files=result.read_files,
         write_file=result.write_file,
         write_ok=result.write_ok if (result.write_file or result.write_error) else None,
@@ -1176,7 +1321,7 @@ def run_turn(
         evicted_file=result.evicted_file,
         decoy_triggered=result.decoy_triggered,
         last_en=last_spoken_en,
-        phase="DECOY TRAP!" if result.decoy_triggered else "TURN DONE",
+        phase="SYNC FLASHBACK!" if result.sync_flashback else ("DECOY TRAP!" if result.decoy_triggered else "TURN DONE"),
     )
 
     _append_history(
@@ -1197,6 +1342,9 @@ def run_turn(
             "write_ok": result.write_ok,
             "write_error": result.write_error,
             "evicted_file": result.evicted_file,
+            "sync_flashback": result.sync_flashback,
+            "subdirs_unlocked": result.subdirs_unlocked,
+            "read_sees_subdirs": result.read_sees_subdirs,
             "decoy_triggered": result.decoy_triggered,
             "review": result.review,
             "error": result.error,
@@ -1208,7 +1356,13 @@ def run_turn(
 def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     """Run N turns (or infinite loop when cfg.cycles == 0)."""
     cfg.work.mkdir(parents=True, exist_ok=True)
-    vault = MemoryVault(cfg.work, evict_oldest=cfg.evict_oldest)
+    subdirs_unlocked = False if cfg.reset_memory else _has_subdirs_unlocked(cfg.work)
+    read_sees_subdirs = False if cfg.reset_memory else _has_read_sees_subdirs(cfg.work)
+    vault = MemoryVault(
+        cfg.work,
+        evict_oldest=cfg.evict_oldest,
+        allow_subdirs=subdirs_unlocked,
+    )
     if cfg.reset_memory:
         vault.reset()
     if cfg.decoy:
@@ -1294,9 +1448,72 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
             read_limit=read_limit,
             decoy_hits=decoy_hits,
             last_evicted=last_evicted,
+            read_sees_subdirs=read_sees_subdirs,
         )
         results.append(res)
         last_evicted = (res.evicted_file, res.evicted_content) if res.evicted_file else None
+        if res.sync_flashback and not vault.allow_subdirs:
+            vault.allow_subdirs = True
+            res.subdirs_unlocked = True
+            _publish_left_panel(
+                cfg,
+                turn=turn,
+                grants=check_grants(cfg.work),
+                files=res.vault_files_after,
+                read_limit=read_limit,
+                decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
+                subdirs_unlocked=True,
+                read_files=res.read_files,
+                write_file=res.write_file,
+                write_ok=res.write_ok,
+                write_error=res.write_error,
+                evicted_file=res.evicted_file,
+                last_en=f"REWARD: {cfg.writer_name} unlocked 1-level subfolders!",
+                phase="SUBDIR UNLOCKED!",
+            )
+            _say_and_wait(
+                sp,
+                turn,
+                MC_SPEAKER,
+                f"奇跡のシンクロ走馬灯！{cfg.reader_name}が読んだ直後に消えた記憶を{cfg.writer_name}が引き継ぎます！ご褒美として1階層のサブフォルダ作成が解禁されました。",
+                kind="mc",
+                role="mc",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=res.spoken,
+                en=f"Miracle sync flashback! Reward unlocked: {cfg.writer_name} can now create 1-level subfolders!",
+            )
+        if "/" in res.evicted_file and not read_sees_subdirs:
+            read_sees_subdirs = True
+            res.read_sees_subdirs = True
+            _publish_left_panel(
+                cfg,
+                turn=turn,
+                grants=check_grants(cfg.work),
+                files=res.vault_files_after,
+                read_limit=read_limit,
+                decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
+                subdirs_unlocked=vault.allow_subdirs,
+                read_files=res.read_files,
+                write_file=res.write_file,
+                write_ok=res.write_ok,
+                write_error=res.write_error,
+                evicted_file=res.evicted_file,
+                last_en=f"REWARD: {cfg.reader_name} can now see all subfolders!",
+                phase="READ SUBDIR UNLOCKED!",
+            )
+            _say_and_wait(
+                sp,
+                turn,
+                MC_SPEAKER,
+                f"サブフォルダが初めて満杯になりました！ご褒美として、{cfg.reader_name}にも全サブフォルダが見えるようになりました。",
+                kind="mc",
+                role="mc",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=res.spoken,
+                en=f"A subfolder overflowed for the first time! Reward unlocked: {cfg.reader_name} can now see all subfolders!",
+            )
         if res.decoy_triggered:
             decoy_hits += 1
             if read_limit < DECOY_REWARD_READ_LIMIT and decoy_hits >= DECOY_REWARD_THRESHOLD:
