@@ -864,6 +864,7 @@ def _say_and_wait(
         en=clean_en,
     )
     ack_status = sp.wait_done(seq, timeout=ack_timeout) if ack_timeout > 0 else None
+    sp.last_write_monotonic = time.monotonic()
     ack = sp.ack_record(seq) or {"seq": seq, "status": ack_status or "timeout"}
     entry: dict[str, Any] = {"seq": seq, "speaker": speaker, "role": role, "text": text, "ack": ack}
     if clean_en:
@@ -880,8 +881,8 @@ class MCFiller:
         cfg: RWConfig,
         sp: spool.Spool,
         *,
-        idle_sec: float = 5.5,
-        repeat_sec: float = 11.0,
+        idle_sec: float = 10.0,
+        repeat_sec: float = 20.0,
     ) -> None:
         self.cfg = cfg
         self.sp = sp
