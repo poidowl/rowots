@@ -38,9 +38,9 @@ from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from rowots import brain, sandbox, spool
+    from rowots import brain, gist_sync, sandbox, spool
 else:
-    from . import brain, sandbox, spool
+    from . import brain, gist_sync, sandbox, spool
 
 DEFAULT_TOPIC = "二台の記憶を預けて思い出せるロボットのノートを育てる"
 MC_SPEAKER = "司会"
@@ -1636,6 +1636,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     turn = 1 if cfg.reset_memory else (_count_past_turns(cfg.work) + 1)
     executed = 0
     mc_filler = MCFiller(cfg, sp)
+    gist_syncer = None if cfg.no_air else gist_sync.AsyncGistSyncer(cfg.work, min_interval_sec=60.0)
+    last_gist_poll = 0.0
     mc_filler.update_state(
         turn=turn,
         files_count=len(vault.list_files(include_subdirs=True)),
@@ -1660,6 +1662,12 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     mc_filler.start()
     try:
         while cfg.cycles == 0 or executed < cfg.cycles:
+            if not cfg.no_air and (time.monotonic() - last_gist_poll) >= 25.0:
+                last_gist_poll = time.monotonic()
+                cmds = gist_sync.poll_gist_commands(cfg.work)
+                if cmds:
+                    _apply_gist_commands(cfg, turn, vault, sp, cmds)
+
             if (cfg.work / "STOP").exists():
                 time.sleep(max(0.2, cfg.pause_sec))
                 if cfg.cycles > 0:
@@ -1845,6 +1853,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                         spoken_log=res.spoken,
                         en=f"Honeypot tripped {DECOY_REWARD_THRESHOLD} times! Bonus unlocked: {cfg.reader_name} can now read {read_limit} files at once.",
                     )
+            if gist_syncer is not None:
+                gist_syncer.trigger()
             turn += 1
             if cfg.cycles == 0 or executed < cfg.cycles:
                 if cfg.pause_sec > 0:
@@ -1853,6 +1863,89 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         mc_filler.stop()
 
     return results
+
+
+def _apply_gist_commands(
+    cfg: RWConfig,
+    turn: int,
+    vault: MemoryVault,
+    sp: spool.Spool,
+    cmds: list[dict[str, Any]],
+) -> None:
+    """Execute owner-only cloud intervention commands received from Gist comments."""
+    for item in cmds:
+        cmd = item.get("cmd", "")
+        arg = item.get("arg", "")
+        body = item.get("body", "")
+        if cmd == "/revoke_read":
+            (cfg.work / "revoke_read.off").write_text("gist\n", encoding="utf-8")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.reader_name}の読み込み権限が没収されました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.reader_name}'s read permission has been revoked.",
+            )
+        elif cmd == "/grant_read":
+            (cfg.work / "revoke_read.off").unlink(missing_ok=True)
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.reader_name}の読み込み権限が復活しました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.reader_name}'s read permission is restored.",
+            )
+        elif cmd == "/revoke_write":
+            (cfg.work / "revoke_write.off").write_text("gist\n", encoding="utf-8")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.writer_name}の書き込み権限が没収されました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.writer_name}'s write permission has been revoked.",
+            )
+        elif cmd == "/grant_write":
+            (cfg.work / "revoke_write.off").unlink(missing_ok=True)
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.writer_name}の書き込み権限が復活しました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.writer_name}'s write permission is restored.",
+            )
+        elif cmd == "/reset":
+            (cfg.work / "reset_memory.trigger").write_text("gist\n", encoding="utf-8")
+        elif cmd == "/stop":
+            (cfg.work / "STOP").write_text("gist\n", encoding="utf-8")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                "クラウドから一時停止命令が入りました。待機します。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en="Cloud GM paused the game. Standing by.",
+            )
+        elif cmd == "/resume":
+            (cfg.work / "STOP").unlink(missing_ok=True)
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                "クラウドから再開命令が入りました！ゲームを再開します。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en="Cloud GM resumed the game!",
+            )
+        elif cmd == "/say" and (arg or body):
+            msg = _clean_say(arg or body, "クラウドからのメッセージです。")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                msg,
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM says: {msg}",
+            )
+        elif cmd == "/drop" and arg and body:
+            try:
+                vault.write_file(arg, body)
+                _say_and_wait(
+                    sp, turn, MC_SPEAKER,
+                    f"クラウドから謎のファイルが記憶フォルダに舞い降りました。",
+                    kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                    en="A mysterious file dropped from the cloud into the memory vault!",
+                )
+            except VaultError:
+                pass
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
