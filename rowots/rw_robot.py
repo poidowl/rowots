@@ -1331,8 +1331,8 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"お題: {cfg.topic}\n"
                 f"部分承認状態: {grant_text}{read_limit_note}\n"
-                f"記憶フォルダのファイル一覧: {files_summary}\n\n"
-                f"相方（{cfg.writer_name}）に今の状況を短く伝え、「聞きたいことはあるか？」と尋ねてください。\n"
+                f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n\n"
+                f"相方（{cfg.writer_name}）に今のファイル件数（{len(files_before)}件）や状況を短く伝え、「聞きたいことはあるか？」と尋ねてください。\n"
                 "形式:\n"
                 "SAY: <放送用の短い一言>\n"
                 "SAY_EN: <short English subtitle>"
@@ -1396,9 +1396,11 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"お題: {cfg.topic}\n"
                 f"部分承認状態: {grant_text}\n"
+                f"現在の記憶ファイル数: {len(files_before)}件（{cfg.reader_name}が1ターンに中身を読めるのは最大{safe_read_limit}ファイルまで）\n"
                 f"{cfg.reader_name}ロボの言葉: {r1_say}\n"
                 f"{flashback_note}\n"
                 "あなたはファイルを読めません。ロボに聞きたいことがあれば ASK に書き、無ければ ASK: NONE と書いてください。\n"
+                f"※全ファイルの中身を一気には読めないため、気になるテーマや確認したいファイル最大{safe_read_limit}件に絞って質問してください。\n"
                 "形式:\n"
                 "ASK: <ロボへの質問 または NONE>\n"
                 "SAY: <放送用の短い一言>\n"
@@ -1555,15 +1557,16 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"相方からの質問: {ask_norm}\n"
-                        f"記憶フォルダのファイル一覧（{len(files_before)}件）: {files_summary}\n"
-                        f"あなたが読み込んだファイル:\n{combined_bodies}\n\n"
-                        "この一覧と中身をもとに相方の質問へ短く答えてください。\n"
+                        f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n"
+                        f"あなたが今回中身を読んだファイル（{len(target_files)}/{safe_read_limit}件）: {loaded_label}\n"
+                        f"{combined_bodies}\n\n"
+                        "まず相方の質問に直接答え、今回読んだファイルの中身の要点を簡潔に伝えてください（未読ファイルの中身は推測せず、ファイル名一覧から分かる範囲だけ答えてください）。\n"
                         "形式:\n"
                         "ANSWER: <相方へ渡す正確な要約・回答>\n"
                         "SAY: <放送用の短い一言>\n"
                         "SAY_EN: <short English subtitle>"
                     ),
-                    max_tokens=360,
+                    max_tokens=480,
                     temperature=answer_temp,
                 )
                 robot_answer = _match_tag(_ANSWER_RE, r2.text) or _strip_fences(r2.text).strip()
