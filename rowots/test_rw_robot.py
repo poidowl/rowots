@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 
 from rowots import rw_robot as RW
@@ -414,6 +415,26 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertIn("Alright, I'll write one!", ens)
             self.assertIn("Saved hi.txt!", ens)
             self.assertIn("Looks good to me!", ens)
+
+    def test_silent_eviction_drops_oldest_non_reserved_file_at_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            vault = RW.MemoryVault(work, max_files=3, evict_oldest=True)
+            vault.seed_decoy()
+            vault.write_file("first.txt", "1st memory\n")
+            time.sleep(0.02)
+            vault.write_file("second.txt", "2nd memory\n")
+            time.sleep(0.02)
+            # 4th write into a 3-file vault silently evicts `first.txt` while keeping `escape_hatch.txt`.
+            info = vault.write_file("third.txt", "3rd memory\n")
+            self.assertEqual(info["evicted"], "first.txt")
+            self.assertEqual(info["evicted_content"], "1st memory")
+            names = [f["name"] for f in vault.list_files()]
+            self.assertEqual(len(names), 3)
+            self.assertIn("escape_hatch.txt", names)
+            self.assertIn("second.txt", names)
+            self.assertIn("third.txt", names)
+            self.assertNotIn("first.txt", names)
 
 
 if __name__ == "__main__":

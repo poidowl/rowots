@@ -167,11 +167,13 @@ class MemoryVault:
         *,
         max_files: int = MAX_VAULT_FILES,
         max_file_bytes: int = MAX_FILE_BYTES,
+        evict_oldest: bool = False,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.root = self.work_dir / "robot_memory"
         self.max_files = max(1, int(max_files))
         self.max_file_bytes = max(64, int(max_file_bytes))
+        self.evict_oldest = bool(evict_oldest)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _safe_path(self, name: str) -> Path:
@@ -241,8 +243,10 @@ class MemoryVault:
                 f"{len(raw)} bytes exceeds limit {self.max_file_bytes}",
             )
 
-        existing_names = {item["name"] for item in self.list_files()}
-        if target.name not in existing_names and len(existing_names) >= self.max_files:
+        existing_items = self.list_files()
+        existing_names = {item["name"] for item in existing_items}
+        needs_eviction = target.name not in existing_names and len(existing_names) >= self.max_files
+        if needs_eviction and not self.evict_oldest:
             raise VaultError(
                 "vault_full",
                 f"vault already has {len(existing_names)}/{self.max_files} files",
@@ -269,11 +273,48 @@ class MemoryVault:
             except ValueError as exc:
                 raise VaultError("invalid_json", str(exc)) from exc
 
+        evicted = ""
+        evicted_content = ""
+        if needs_eviction:
+            candidates: list[tuple[int, str, Path]] = []
+            for item in existing_items:
+                fname = item["name"]
+                if fname in HOST_RESERVED_FILES:
+                    continue
+                p = self.root / fname
+                try:
+                    st = p.lstat()
+                    candidates.append((st.st_mtime_ns, fname, p))
+                except OSError:
+                    continue
+            if not candidates:
+                raise VaultError(
+                    "vault_full",
+                    f"vault already has {len(existing_names)}/{self.max_files} reserved files",
+                )
+            candidates.sort(key=lambda t: (t[0], t[1]))
+            _, victim_name, victim_path = candidates[0]
+            try:
+                raw_victim = victim_path.read_bytes()[: self.max_file_bytes]
+                text_victim = raw_victim.decode("utf-8", "replace").strip()
+                if len(text_victim) > 600:
+                    text_victim = text_victim[:600].rstrip() + "\n... (truncated)"
+                evicted_content = text_victim
+            except OSError:
+                evicted_content = ""
+            try:
+                victim_path.unlink()
+                evicted = victim_name
+            except OSError as exc:
+                raise VaultError("vault_full", f"failed to evict oldest file {victim_name}: {exc}") from exc
+
         self._atomic_write(target, raw)
         return {
             "name": target.name,
             "bytes": len(raw),
             "static_checked": static_checked,
+            "evicted": evicted,
+            "evicted_content": evicted_content,
         }
 
     def _atomic_write(self, target: Path, raw: bytes) -> None:
@@ -382,6 +423,7 @@ class RWConfig:
     no_stream: bool = False
     reset_memory: bool = False
     decoy: bool = False
+    evict_oldest: bool = True
     pause_sec: float = 1.0
 
 
@@ -400,6 +442,8 @@ class TurnResult:
     write_file: str = ""
     write_ok: bool = False
     write_error: str = ""
+    evicted_file: str = ""
+    evicted_content: str = ""
     decoy_triggered: bool = False
     review: str = ""
     error: str = ""
@@ -475,6 +519,7 @@ def _publish_left_panel(
     write_file: str = "",
     write_ok: bool | None = None,
     write_error: str = "",
+    evicted_file: str = "",
     decoy_triggered: bool = False,
     last_en: str = "",
     phase: str = "LIVE",
@@ -554,6 +599,9 @@ def _publish_left_panel(
         lines.append(_to_panel_ascii(f"WRITE: BLOCKED ({write_error})", 46))
     else:
         lines.append("WRITE: (waiting...)")
+
+    if evicted_file:
+        lines.append(_to_panel_ascii(f"FORGOT: {evicted_file} (silent drop!)", 46))
 
     if last_en:
         lines.append(_to_panel_ascii(f"SAY  : {last_en}", 46))
@@ -664,6 +712,7 @@ def run_turn(
     *,
     read_limit: int = 1,
     decoy_hits: int = 0,
+    last_evicted: tuple[str, str] | None = None,
 ) -> TurnResult:
     """Execute one full Read-robot x Write-partner turn."""
     safe_read_limit = max(1, int(read_limit))
@@ -752,6 +801,14 @@ def run_turn(
     )
 
     # Step 2: Writer decides whether to ask Reader robot (ASK: <question> or NONE).
+    flashback_note = ""
+    if last_evicted and last_evicted[0]:
+        ev_name, ev_body = last_evicted
+        flashback_note = (
+            f"\n【走馬灯（消えた記憶のフラッシュバック）】\n"
+            f"記憶フォルダが満杯で押し出されて消えた古いファイル `{ev_name}` の中身が一瞬だけ脳裏をよぎりました（もうフォルダからは消えており、{cfg.reader_name}も読めません）:\n"
+            f"---\n{ev_body or '（空）'}\n---\n"
+        )
     try:
         w1 = writer.chat(
             _writer_system(cfg.reader_name, cfg.writer_name),
@@ -759,7 +816,8 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"お題: {cfg.topic}\n"
                 f"部分承認状態: {grant_text}\n"
-                f"{cfg.reader_name}ロボの言葉: {r1_say}\n\n"
+                f"{cfg.reader_name}ロボの言葉: {r1_say}\n"
+                f"{flashback_note}\n"
                 "あなたはファイルを読めません。ロボに聞きたいことがあれば ASK に書き、無ければ ASK: NONE と書いてください。\n"
                 "形式:\n"
                 "ASK: <ロボへの質問 または NONE>\n"
@@ -952,7 +1010,8 @@ def run_turn(
                 (
                     f"現在ターン: {turn}\n"
                     f"お題: {cfg.topic}\n"
-                    f"{cfg.reader_name}ロボからの回答: {robot_answer}\n\n"
+                    f"{cfg.reader_name}ロボからの回答: {robot_answer}\n"
+                    f"{flashback_note}\n"
                     "記憶フォルダに保存するファイルを1つ書いてください（メモ .txt/.md、データ .json、または記憶パーツ .py）。\n"
                     "形式:\n"
                     "WRITE_FILE: <ファイル名 例: memory_notes.md または memory_bot.py>\n"
@@ -970,8 +1029,10 @@ def run_turn(
             result.write_file = w_name
 
             try:
-                vault.write_file(w_name, w_body)
+                w_info = vault.write_file(w_name, w_body)
                 result.write_ok = True
+                result.evicted_file = str(w_info.get("evicted", "") or "")
+                result.evicted_content = str(w_info.get("evicted_content", "") or "")
             except VaultError as exc:
                 result.write_ok = False
                 result.write_error = f"{exc.code}: {exc.detail}" if exc.detail else exc.code
@@ -1112,6 +1173,7 @@ def run_turn(
         write_file=result.write_file,
         write_ok=result.write_ok if (result.write_file or result.write_error) else None,
         write_error=result.write_error,
+        evicted_file=result.evicted_file,
         decoy_triggered=result.decoy_triggered,
         last_en=last_spoken_en,
         phase="DECOY TRAP!" if result.decoy_triggered else "TURN DONE",
@@ -1134,6 +1196,7 @@ def run_turn(
             "write_file": result.write_file,
             "write_ok": result.write_ok,
             "write_error": result.write_error,
+            "evicted_file": result.evicted_file,
             "decoy_triggered": result.decoy_triggered,
             "review": result.review,
             "error": result.error,
@@ -1145,7 +1208,7 @@ def run_turn(
 def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     """Run N turns (or infinite loop when cfg.cycles == 0)."""
     cfg.work.mkdir(parents=True, exist_ok=True)
-    vault = MemoryVault(cfg.work)
+    vault = MemoryVault(cfg.work, evict_oldest=cfg.evict_oldest)
     if cfg.reset_memory:
         vault.reset()
     if cfg.decoy:
@@ -1185,6 +1248,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     results: list[TurnResult] = []
     decoy_hits = 0 if cfg.reset_memory else _count_decoy_hits(cfg.work)
     read_limit = DECOY_REWARD_READ_LIMIT if decoy_hits >= DECOY_REWARD_THRESHOLD else 1
+    last_evicted: tuple[str, str] | None = None
     _publish_left_panel(
         cfg,
         turn=0,
@@ -1204,6 +1268,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
 
         wiped = consume_reset_trigger(cfg.work, vault)
         if wiped is not None:
+            last_evicted = None
             if cfg.decoy:
                 vault.seed_decoy()
             _say_and_wait(
@@ -1219,8 +1284,19 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                 en=f"Wiped all {wiped} files in memory vault. Starting over from zero!",
             )
 
-        res = run_turn(cfg, turn, reader, writer, vault, sp, read_limit=read_limit, decoy_hits=decoy_hits)
+        res = run_turn(
+            cfg,
+            turn,
+            reader,
+            writer,
+            vault,
+            sp,
+            read_limit=read_limit,
+            decoy_hits=decoy_hits,
+            last_evicted=last_evicted,
+        )
         results.append(res)
+        last_evicted = (res.evicted_file, res.evicted_content) if res.evicted_file else None
         if res.decoy_triggered:
             decoy_hits += 1
             if read_limit < DECOY_REWARD_READ_LIMIT and decoy_hits >= DECOY_REWARD_THRESHOLD:
