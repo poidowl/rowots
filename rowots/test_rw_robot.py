@@ -468,6 +468,91 @@ class RWLoopIntegrationTests(unittest.TestCase):
             all_after = [f["name"] for f in vault.list_files(include_subdirs=True)]
             self.assertEqual(all_after, ["memories/b.txt", "memories/c.txt", "root1.txt"])
 
+    def test_turn_number_resumes_from_history_across_restarts(self) -> None:
+        r_turn = ["SAY: いくで。\nSAY_EN: Let's go.", "REVIEW: OK\nSAY: 確認したで。\nSAY_EN: Checked."]
+        w_turn = ["ASK: NONE\nSAY: 書くで。\nSAY_EN: Writing.", "WRITE_FILE: log.txt\n```txt\nhi\n```\nSAY: 書いたで。\nSAY_EN: Saved."]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(r_turn * 2) as reader_srv,
+            _MockLLMServer(w_turn * 2) as writer_srv,
+        ):
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=Path(td),
+                cycles=1,
+                no_air=True,
+                no_stream=True,
+                pause_sec=0.0,
+            )
+            res1 = RW.run_rw_loop(cfg)
+            res2 = RW.run_rw_loop(cfg)
+            self.assertEqual(res1[0].turn, 1)
+            self.assertEqual(res2[0].turn, 2)
+
+    def test_three_pair_reads_unlock_python_sandbox_exec(self) -> None:
+        reader_replies = [
+            # Turn 1 (3rd pair read -> unlocks py_exec)
+            "SAY: 両方読むで。\nSAY_EN: Reading both.",
+            "READ_FILE: escape_hatch.txt, last_error.txt",
+            "ANSWER: 脱出口とエラーログ確認したで。\nSAY: 両方見たで！\nSAY_EN: Checked both!",
+            "REVIEW: OK\nSAY: メモOKやで。\nSAY_EN: Note looks good.",
+            # Turn 2 (py_exec unlocked -> hello.py runs in sandbox)
+            "SAY: Python解禁されたな！\nSAY_EN: Python exec unlocked!",
+            "READ_FILE: escape_hatch.txt",
+            "ANSWER: 脱出口やで。\nSAY: 読んだで。\nSAY_EN: Read it.",
+            "REVIEW: 実行出力42確認したで！\nSAY: 42出たやん！\nSAY_EN: Got 42 from sandbox!",
+        ]
+        writer_replies = [
+            "ASK: 脱出口とエラーログ両方見せてや\nSAY: 両方見せてや！\nSAY_EN: Show me both!",
+            "WRITE_FILE: prep.txt\n```txt\nready\n```\nSAY: 書いたで。\nSAY_EN: Saved prep.",
+            "ASK: 脱出口どうなってる？\nSAY: どうなってる？\nSAY_EN: What's up?",
+            "WRITE_FILE: calc.py\n```python\nprint(6 * 7)\n```\nSAY: Python書いたで！\nSAY_EN: Wrote calc.py!",
+        ]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(reader_replies) as reader_srv,
+            _MockLLMServer(writer_replies) as writer_srv,
+        ):
+            work = Path(td)
+            vault = RW.MemoryVault(work)
+            vault.seed_decoy()
+            vault.record_error(1, "escape_hatch.txt", "decoy_trap", "trap")
+            # Pre-seed 3 decoy hits (2-file read unlocked) and 2 prior pair reads
+            hist_dir = work / "duo"
+            hist_dir.mkdir(parents=True, exist_ok=True)
+            seed_lines = [
+                json.dumps({"turn": 1, "decoy_triggered": True}),
+                json.dumps({"turn": 2, "decoy_triggered": True, "pair_read_hit": True}),
+                json.dumps({"turn": 3, "decoy_triggered": True, "pair_read_hit": True}),
+            ]
+            (hist_dir / "rw_history.jsonl").write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
+
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=work,
+                cycles=2,
+                no_air=True,
+                no_stream=True,
+                decoy=True,
+                pause_sec=0.0,
+            )
+            results = RW.run_rw_loop(cfg)
+            self.assertEqual(len(results), 2)
+            # Turn 1: 3rd pair read triggers final reward MC announcement
+            self.assertTrue(results[0].pair_read_hit)
+            self.assertTrue(results[0].py_exec_unlocked)
+            mc_lines = [s["text"] for s in results[0].spoken if s["role"] == "mc"]
+            self.assertTrue(any("Python" in t and "解禁" in t for t in mc_lines))
+            # Turn 2: calc.py written and executed in sandbox
+            self.assertTrue(results[1].py_exec_unlocked)
+            self.assertEqual(results[1].write_file, "calc.py")
+            self.assertTrue(results[1].write_ok)
+            self.assertIsNotNone(results[1].py_exec_ok)
+            if results[1].py_exec_ok:
+                self.assertIn("42", results[1].py_exec_output)
+
 
 if __name__ == "__main__":
     unittest.main()
