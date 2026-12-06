@@ -376,6 +376,45 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertTrue(results[3].read_ok)
             self.assertTrue(results[3].write_ok)
 
+    def test_bilingual_spool_en_field_and_say_en_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            sp = RW.spool.Spool(work, no_air=False)
+            seq = sp.write(1, "rowot read", "偽脱出口やんけ！", role="robo", en="That's a fake escape hatch!")
+            spool_file = work / "manzai_spool" / f"{seq:016d}.json"
+            payload = json.loads(spool_file.read_text(encoding="utf-8"))
+            self.assertEqual(payload["text"], "偽脱出口やんけ！")
+            self.assertEqual(payload["en"], "That's a fake escape hatch!")
+
+        reader_replies = [
+            "SAY: 記憶は0件やで。\nSAY_EN: Memory vault is empty.",
+            "REVIEW: バッチリや。\nSAY: 確認したで！\nSAY_EN: Looks good to me!",
+        ]
+        writer_replies = [
+            "ASK: NONE\nSAY: ほな書くわ！\nSAY_EN: Alright, I'll write one!",
+            "WRITE_FILE: hi.txt\n```txt\nhello\n```\nSAY: 書いたで！\nSAY_EN: Saved hi.txt!",
+        ]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(reader_replies) as reader_srv,
+            _MockLLMServer(writer_replies) as writer_srv,
+        ):
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=Path(td),
+                cycles=1,
+                no_air=True,
+                no_stream=True,
+                pause_sec=0.0,
+            )
+            results = RW.run_rw_loop(cfg)
+            ens = [s.get("en", "") for s in results[0].spoken]
+            self.assertIn("Memory vault is empty.", ens)
+            self.assertIn("Alright, I'll write one!", ens)
+            self.assertIn("Saved hi.txt!", ens)
+            self.assertIn("Looks good to me!", ens)
+
 
 if __name__ == "__main__":
     unittest.main()

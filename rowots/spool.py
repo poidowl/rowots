@@ -99,10 +99,12 @@ class Spool:
         model: str = "",
         machine: str = "",
         tok_s: float | None = None,
+        en: str = "",
     ) -> int:
         """Validate and atomically publish a spool utterance, or log to stdout in no_air mode."""
         clean_speaker = _sanitize_speaker(speaker)
         clean_text = _sanitize_text(text)
+        clean_en = _sanitize_utf8(str(en)).replace("\r", " ").replace("\n", " ").replace("\t", " ").strip() if en else ""
 
         if kind not in VALID_KINDS:
             raise ValueError(f"invalid kind {kind!r}; expected one of {sorted(VALID_KINDS)}")
@@ -113,8 +115,9 @@ class Spool:
         seq = self.next_seq()
 
         if self.no_air:
+            en_suffix = f" | EN: {clean_en}" if clean_en else ""
             self._out.write(
-                f"[NO-AIR] seq={seq} r={safe_round} [{kind}/{role or '-'}] {clean_speaker}: {clean_text}\n"
+                f"[NO-AIR] seq={seq} r={safe_round} [{kind}/{role or '-'}] {clean_speaker}: {clean_text}{en_suffix}\n"
             )
             self._out.flush()
             self.acks[seq] = {"seq": seq, "status": "aired", "reason": "no_air"}
@@ -137,6 +140,8 @@ class Spool:
             obj["model"] = _sanitize_utf8(str(model))
         if machine:
             obj["machine"] = _sanitize_utf8(str(machine))
+        if clean_en:
+            obj["en"] = clean_en
         if tok_s is not None and not isinstance(tok_s, bool):
             try:
                 tps = float(tok_s)
