@@ -566,6 +566,62 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertTrue(any("105ターン" in ja and "32個" in ja for ja, _ in lines))
             self.assertTrue(any("2回踏破" in ja for ja, _ in lines))
 
+    def test_gist_command_parsing_and_cloud_intervention(self) -> None:
+        self.assertEqual(RW.gist_sync.parse_gist_command("/revoke_read"), ("/revoke_read", "", ""))
+        self.assertEqual(
+            RW.gist_sync.parse_gist_command("/drop clue.txt\nsecret hint\nline2"),
+            ("/drop", "clue.txt", "secret hint\nline2"),
+        )
+        self.assertIsNone(RW.gist_sync.parse_gist_command("just a normal viewer comment"))
+        self.assertIsNone(RW.gist_sync.parse_gist_command("/unknown_cmd"))
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            cfg = RW.RWConfig(work=work, no_air=True)
+            vault = RW.MemoryVault(work)
+            sp = RW.spool.Spool(work, no_air=True)
+            RW._apply_gist_commands(
+                cfg,
+                10,
+                vault,
+                sp,
+                [
+                    {"id": 1, "cmd": "/revoke_read", "arg": "", "body": ""},
+                    {"id": 2, "cmd": "/drop", "arg": "cloud_clue.txt", "body": "from cloud!\n"},
+                ],
+            )
+            self.assertTrue((work / "revoke_read.off").exists())
+            self.assertEqual(vault.read_file("cloud_clue.txt").strip(), "from cloud!")
+            RW._apply_gist_commands(cfg, 11, vault, sp, [{"id": 3, "cmd": "/grant_read", "arg": "", "body": ""}])
+            self.assertFalse((work / "revoke_read.off").exists())
+
+    def test_reset_trigger_auto_archives_memory_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            vault = RW.MemoryVault(work, allow_subdirs=True)
+            vault.write_file("notes.md", "run1 note\n")
+            vault.write_file("memories/deep.txt", "deep note\n")
+            hist_dir = work / "duo"
+            hist_dir.mkdir(parents=True, exist_ok=True)
+            (hist_dir / "rw_history.jsonl").write_text('{"turn": 1}\n', encoding="utf-8")
+            (work / "manzai_ack.jsonl").write_text('{"seq": 1}\n', encoding="utf-8")
+            (work / "reset_memory.trigger").write_text("1", encoding="utf-8")
+
+            wiped = RW.consume_reset_trigger(work, vault)
+            self.assertEqual(wiped, 2)
+            self.assertEqual(vault.list_files(include_subdirs=True), [])
+            self.assertFalse((hist_dir / "rw_history.jsonl").exists())
+            # Live ack log is copied (never moved) so broadcast engine stays intact
+            self.assertTrue((work / "manzai_ack.jsonl").exists())
+
+            archives = list((work / "archives").glob("run_*"))
+            self.assertEqual(len(archives), 1)
+            arch = archives[0]
+            self.assertEqual((arch / "robot_memory" / "notes.md").read_text(encoding="utf-8").strip(), "run1 note")
+            self.assertEqual((arch / "robot_memory" / "memories" / "deep.txt").read_text(encoding="utf-8").strip(), "deep note")
+            self.assertIn('"turn": 1', (arch / "duo" / "rw_history.jsonl").read_text(encoding="utf-8"))
+            self.assertTrue((arch / "manzai_ack.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
