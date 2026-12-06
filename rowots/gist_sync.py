@@ -155,7 +155,15 @@ def build_gist_files(work_dir: Path) -> dict[str, str]:
     if not recent_notes:
         note_lines.append("*(no notes yet)*")
 
-    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else "{}\n")
+    compact_records: list[dict[str, Any]] = []
+    for r in records[-30:]:
+        c = dict(r)
+        if isinstance(c.get("vault_files_before"), list):
+            c["vault_files_before_count"] = len(c.pop("vault_files_before"))
+        if isinstance(c.get("vault_files_after"), list):
+            c["vault_files_after_count"] = len(c.pop("vault_files_after"))
+        compact_records.append(c)
+    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in compact_records) + ("\n" if compact_records else "{}\n")
 
     return {
         "00_rowots_status.md": "\n".join(status_lines) + "\n",
@@ -199,6 +207,7 @@ def sync_gist(work_dir: Path | str, *, public: bool = True, timeout: float = 20.
                 except ValueError:
                     pass
                 return url_path.read_text(encoding="utf-8").strip() if url_path.exists() else f"https://gist.github.com/{gist_id}"
+            return None
         except (OSError, subprocess.SubprocessError):
             return None
 
