@@ -1,0 +1,878 @@
+"""Read-only robot (PC) x Write-only partner (Mac) dual-LLM orchestrator (`rowot`).
+
+Separation of duties enforced in host Python code (stdlib only, zero external deps):
+- Reader robot (`role="robo"`, e.g. PC :8080): granted READ-only access to `<work>/robot_memory/`.
+  Can list and read files, answer partner queries, and review written files. Cannot write or delete.
+- Writer partner (`role="maru3"`, e.g. Mac :8090): granted WRITE-only access to `<work>/robot_memory/`.
+  Has no read access to past files, so it must ask the Reader robot whenever it wants to recall
+  what is stored or what happened before.
+- Live grant revocation & reset:
+  - `<work>/revoke_read.off` revokes Reader's read permission immediately.
+  - `<work>/revoke_write.off` revokes Writer's write permission immediately.
+  - `<work>/reset_memory.trigger` (or `--reset-memory`) wipes `<work>/robot_memory/` back to zero.
+- No Gate, No Exec:
+  - `.py` files written by Writer MUST pass `sandbox.check_python_code()` before saving.
+  - Written code is never executed on the host.
+- Broadcast bridge:
+  - All spoken lines (`SAY`) and host regulation announcements (`role="mc"`) go through
+    `rowots.spool.Spool` -> `<work>/manzai_spool/` -> Rust `mini_bunshinkyoku` (`fuse.rs`).
+
+Supports both:
+  python3 -m rowots.rw_robot [flags]
+  python3 rowots/rw_robot.py [flags]
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from rowots import brain, sandbox, spool
+else:
+    from . import brain, sandbox, spool
+
+DEFAULT_TOPIC = "二台の記憶を預けて思い出せるロボットのノートを育てる"
+MC_SPEAKER = "司会"
+
+MAX_VAULT_FILES = 32
+MAX_FILE_BYTES = 16 * 1024  # 16 KiB per file
+MAX_READ_PREVIEW_CHARS = 4000
+MAX_SAY_CHARS = 60
+
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}\.(txt|md|json|py)$")
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_-]*)[ \t\r]*\n(.*?)```", re.DOTALL)
+_TAG_PREFIX = r"^[ \t]*(?:(?:#{1,6}|[-*•])[ \t]+)?(?:\*\*|__|`)?"
+_TAG_SEP = r"(?:\*\*|__|`)?[ \t]*[:：](?:\*\*|__|`)?[ \t]*"
+_SAY_RE = re.compile(rf"(?im){_TAG_PREFIX}(?:SAY|BANTER){_TAG_SEP}(.+)$")
+_ASK_RE = re.compile(rf"(?im){_TAG_PREFIX}ASK{_TAG_SEP}(.+)$")
+_READ_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}READ_FILE{_TAG_SEP}(.+)$")
+_ANSWER_RE = re.compile(rf"(?im){_TAG_PREFIX}ANSWER{_TAG_SEP}(.+)$")
+_WRITE_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}WRITE_FILE{_TAG_SEP}(.+)$")
+_REVIEW_RE = re.compile(rf"(?im){_TAG_PREFIX}REVIEW{_TAG_SEP}(.+)$")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sanitize_utf8(text: str) -> str:
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _clean_say(text: str, fallback: str) -> str:
+    cleaned = _sanitize_utf8(text or "")
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned).strip()
+    cleaned = cleaned.strip("「」『』\"'` ")
+    if not cleaned:
+        cleaned = fallback
+    if len(cleaned) > MAX_SAY_CHARS:
+        cleaned = cleaned[: MAX_SAY_CHARS - 1].rstrip() + "…"
+    return cleaned
+
+
+def _strip_fences(text: str) -> str:
+    return _FENCED_BLOCK_RE.sub("", text or "")
+
+
+def _match_tag(pattern: re.Pattern[str], text: str) -> str:
+    m = pattern.search(_strip_fences(text))
+    if not m:
+        return ""
+    return m.group(1).strip().strip("`\"' ")
+
+
+def _extract_write_body(raw: str) -> str:
+    """Extract file body from the first fenced block, or lines after WRITE_FILE."""
+    m = _FENCED_BLOCK_RE.search(raw or "")
+    if m:
+        return _sanitize_utf8(m.group(2)).strip("\n") + "\n"
+    lines = (raw or "").splitlines()
+    for idx, line in enumerate(lines):
+        if _WRITE_FILE_RE.match(line):
+            body_lines: list[str] = []
+            for rest in lines[idx + 1 :]:
+                if _SAY_RE.match(rest) or _ASK_RE.match(rest) or _REVIEW_RE.match(rest):
+                    continue
+                body_lines.append(rest)
+            body = "\n".join(body_lines).strip()
+            if body:
+                return _sanitize_utf8(body) + "\n"
+    return ""
+
+
+def validate_vault_filename(name: str) -> tuple[bool, str]:
+    """Validate a flat, traversal-free filename inside `<work>/robot_memory/`."""
+    candidate = (name or "").strip().strip("`\"' ")
+    if not candidate:
+        return False, "empty_filename"
+    if "/" in candidate or "\\" in candidate or ".." in candidate or "\x00" in candidate:
+        return False, "path_traversal_forbidden"
+    if not _SAFE_FILENAME_RE.match(candidate):
+        return False, "invalid_filename_format"
+    return True, candidate
+
+
+class VaultError(Exception):
+    """Structured error raised when a vault operation violates policy or bounds."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+class MemoryVault:
+    """Host-enforced sandboxed flat directory `<work>/robot_memory/`."""
+
+    def __init__(
+        self,
+        work_dir: Path | str,
+        *,
+        max_files: int = MAX_VAULT_FILES,
+        max_file_bytes: int = MAX_FILE_BYTES,
+    ) -> None:
+        self.work_dir = Path(work_dir)
+        self.root = self.work_dir / "robot_memory"
+        self.max_files = max(1, int(max_files))
+        self.max_file_bytes = max(64, int(max_file_bytes))
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _safe_path(self, name: str) -> Path:
+        ok, res = validate_vault_filename(name)
+        if not ok:
+            raise VaultError(res, f"rejected filename {name!r}")
+        target = self.root / res
+        if target.is_symlink():
+            raise VaultError("symlink_forbidden", f"{res} is a symlink")
+        resolved_root = self.root.resolve()
+        resolved_target = target.resolve()
+        if resolved_target.parent != resolved_root:
+            raise VaultError("path_escape_forbidden", f"{res} escapes vault root")
+        return target
+
+    def list_files(self) -> list[dict[str, Any]]:
+        """Return sorted metadata of regular valid files inside the vault."""
+        if not self.root.is_dir():
+            return []
+        entries: list[dict[str, Any]] = []
+        for entry in sorted(self.root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            ok, _ = validate_vault_filename(entry.name)
+            if not ok:
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            entries.append({"name": entry.name, "bytes": st.st_size})
+        return entries
+
+    def read_file(self, name: str, *, max_chars: int = MAX_READ_PREVIEW_CHARS) -> str:
+        """Read a single vault file with strict bounds and symlink protection."""
+        target = self._safe_path(name)
+        if not target.exists():
+            raise VaultError("not_found", f"{name} does not exist")
+        if not target.is_file() or target.is_symlink():
+            raise VaultError("not_regular_file", f"{name} is not a regular file")
+        raw = target.read_bytes()
+        if len(raw) > self.max_file_bytes:
+            raw = raw[: self.max_file_bytes]
+        text = raw.decode("utf-8", "replace")
+        if len(text) > max_chars:
+            text = text[:max_chars] + "\n... (truncated)"
+        return text
+
+    def write_file(self, name: str, content: str) -> dict[str, Any]:
+        """Validate and atomically write a file into the vault.
+
+        Enforces No Gate, No Exec: `.py` files must pass `sandbox.check_python_code()`.
+        """
+        target = self._safe_path(name)
+        clean_content = _sanitize_utf8(content or "")
+        if not clean_content.strip():
+            raise VaultError("empty_content", "refusing to write empty content")
+        raw = clean_content.encode("utf-8")
+        if len(raw) > self.max_file_bytes:
+            raise VaultError(
+                "file_too_large",
+                f"{len(raw)} bytes exceeds limit {self.max_file_bytes}",
+            )
+
+        existing_names = {item["name"] for item in self.list_files()}
+        if target.name not in existing_names and len(existing_names) >= self.max_files:
+            raise VaultError(
+                "vault_full",
+                f"vault already has {len(existing_names)}/{self.max_files} files",
+            )
+
+        static_checked = False
+        if target.suffix == ".py":
+            report = sandbox.check_python_code(clean_content)
+            static_checked = True
+            if not report.ok:
+                reasons = "; ".join(f"{f.rule}: {f.message}" for f in report.findings[:3])
+                raise VaultError("static_check_failed", reasons or "python static check rejected")
+
+        if target.suffix == ".json":
+            try:
+                json.loads(clean_content)
+            except ValueError as exc:
+                raise VaultError("invalid_json", str(exc)) from exc
+
+        tmp = self.root / f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+        return {
+            "name": target.name,
+            "bytes": len(raw),
+            "static_checked": static_checked,
+        }
+
+    def reset(self) -> int:
+        """Delete all vault files and return count removed."""
+        removed = 0
+        if not self.root.is_dir():
+            return 0
+        for entry in list(self.root.iterdir()):
+            if entry.is_symlink() or entry.is_file():
+                try:
+                    entry.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
+
+
+@dataclass
+class Grants:
+    """Live partial-approval state enforced by the host."""
+
+    read_ok: bool
+    write_ok: bool
+
+    def summary_ja(self, reader_name: str, writer_name: str) -> str:
+        r = "読み込み承認中" if self.read_ok else "読み込み没収中"
+        w = "書き込み承認中" if self.write_ok else "書き込み没収中"
+        return f"{reader_name}={r}（書込不可） / {writer_name}={w}（読込不可）"
+
+
+def check_grants(work_dir: Path) -> Grants:
+    return Grants(
+        read_ok=not (work_dir / "revoke_read.off").exists(),
+        write_ok=not (work_dir / "revoke_write.off").exists(),
+    )
+
+
+def consume_reset_trigger(work_dir: Path, vault: MemoryVault) -> int | None:
+    """If `<work>/reset_memory.trigger` exists, wipe vault and remove trigger."""
+    trig = work_dir / "reset_memory.trigger"
+    if not trig.exists():
+        return None
+    removed = vault.reset()
+    try:
+        trig.unlink()
+    except OSError:
+        pass
+    return removed
+
+
+@dataclass
+class RWConfig:
+    reader_url: str = "http://127.0.0.1:8080/v1"
+    writer_url: str = "http://127.0.0.1:8090/v1"
+    reader_model: str = ""
+    writer_model: str = ""
+    reader_name: str = "rowot read"
+    writer_name: str = "rowot write"
+    work: Path = Path("./work")
+    topic: str = DEFAULT_TOPIC
+    cycles: int = 1
+    timeout: float = 30.0
+    ack_timeout: float = 45.0
+    no_air: bool = False
+    no_stream: bool = False
+    reset_memory: bool = False
+    pause_sec: float = 1.0
+
+
+@dataclass
+class TurnResult:
+    turn: int
+    grants: dict[str, bool]
+    vault_files_before: list[str]
+    vault_files_after: list[str]
+    ask: str = ""
+    read_file: str = ""
+    read_ok: bool = False
+    answer: str = ""
+    write_file: str = ""
+    write_ok: bool = False
+    write_error: str = ""
+    review: str = ""
+    error: str = ""
+    spoken: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _append_history(work_dir: Path, record: dict[str, Any]) -> None:
+    hist_dir = work_dir / "duo"
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    hist_path = hist_dir / "rw_history.jsonl"
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with open(hist_path, "a", encoding="utf-8") as fh:
+        fh.write(_sanitize_utf8(line))
+        fh.flush()
+
+
+def _say_and_wait(
+    sp: spool.Spool,
+    turn: int,
+    speaker: str,
+    text: str,
+    *,
+    kind: str,
+    role: str,
+    topic: str,
+    ack_timeout: float,
+    spoken_log: list[dict[str, Any]],
+    model: str = "",
+    machine: str = "",
+    tok_s: float | None = None,
+) -> dict[str, Any]:
+    seq = sp.write(
+        turn,
+        speaker,
+        text,
+        kind=kind,
+        role=role,
+        topic=topic,
+        model=model,
+        machine=machine,
+        tok_s=tok_s,
+    )
+    ack_status = sp.wait_done(seq, timeout=ack_timeout) if ack_timeout > 0 else None
+    ack = sp.ack_record(seq) or {"seq": seq, "status": ack_status or "timeout"}
+    entry = {"seq": seq, "speaker": speaker, "role": role, "text": text, "ack": ack}
+    spoken_log.append(entry)
+    return ack
+
+
+def _reader_system(reader_name: str, writer_name: str) -> str:
+    return (
+        f"あなたは記憶担当ロボット「{reader_name}」です。相方は「{writer_name}」。\n"
+        "重要ルール:\n"
+        "- あなたに部分承認されているのは記憶フォルダの「読み込み」だけです。自分で書き込むことはできません。\n"
+        "- 相方には記憶がなく、ファイルも読めません。あなたから状況を伝え、聞かれたらファイルを読んで答えます。\n"
+        "- ホストから渡された事実（ファイル一覧や中身）だけを根拠にし、存在しないファイルや中身を捏造しないでください。\n"
+        "- SAY は放送字幕用なので日本語で35文字以内の短い一言にしてください。\n"
+    )
+
+
+def _writer_system(reader_name: str, writer_name: str) -> str:
+    return (
+        f"あなたは書き込み担当の相方「{writer_name}」です。記憶ロボットは「{reader_name}」。\n"
+        "重要ルール:\n"
+        "- あなたには記憶がなく、過去のファイルを自分で読む権限もありません。\n"
+        "- あなたに部分承認されているのは記憶フォルダへの「書き込み」だけです。\n"
+        "- 過去の内容を知りたければ必ずロボットに質問（ASK）してください。\n"
+        "- ファイル名は英数字とハイフン/アンダースコアのみ、拡張子は .txt / .md / .json / .py のいずれか。\n"
+        "- .py を書く場合、subprocess / os.system / socket / eval / exec 等の危険な処理は禁止です。\n"
+        "- SAY は放送字幕用なので日本語で35文字以内の短い一言にしてください。\n"
+    )
+
+
+def run_turn(
+    cfg: RWConfig,
+    turn: int,
+    reader: brain.Brain,
+    writer: brain.Brain,
+    vault: MemoryVault,
+    sp: spool.Spool,
+) -> TurnResult:
+    """Execute one full Read-robot x Write-partner turn."""
+    grants = check_grants(cfg.work)
+    files_before = [f["name"] for f in vault.list_files()]
+    result = TurnResult(
+        turn=turn,
+        grants={"read_ok": grants.read_ok, "write_ok": grants.write_ok},
+        vault_files_before=files_before,
+        vault_files_after=list(files_before),
+    )
+
+    grant_text = grants.summary_ja(cfg.reader_name, cfg.writer_name)
+    files_summary = ", ".join(files_before) if files_before else "（まだ0件）"
+
+    # Step 1: Reader robot checks status and asks Writer if it wants to recall anything.
+    try:
+        r1 = reader.chat(
+            _reader_system(cfg.reader_name, cfg.writer_name),
+            (
+                f"現在ターン: {turn}\n"
+                f"お題: {cfg.topic}\n"
+                f"部分承認状態: {grant_text}\n"
+                f"記憶フォルダのファイル一覧: {files_summary}\n\n"
+                f"相方（{cfg.writer_name}）に今の状況を短く伝え、「聞きたいことはあるか？」と尋ねてください。\n"
+                "形式:\nSAY: <放送用の短い一言>"
+            ),
+            max_tokens=200,
+            temperature=0.5,
+        )
+    except brain.BrainError as exc:
+        result.error = f"reader_prompt_failed:{exc.kind}"
+        _say_and_wait(
+            sp,
+            turn,
+            MC_SPEAKER,
+            f"{cfg.reader_name}ロボが応答できませんでした。待機します。",
+            kind="mc",
+            role="mc",
+            topic=cfg.topic,
+            ack_timeout=cfg.ack_timeout,
+            spoken_log=result.spoken,
+        )
+        return result
+
+    r1_say = _clean_say(
+        _match_tag(_SAY_RE, r1.text),
+        f"記憶は{len(files_before)}件やで。聞きたいことあるか？",
+    )
+    _say_and_wait(
+        sp,
+        turn,
+        cfg.reader_name,
+        r1_say,
+        kind="llm",
+        role="robo",
+        topic=cfg.topic,
+        ack_timeout=cfg.ack_timeout,
+        spoken_log=result.spoken,
+        model=r1.model,
+        machine=cfg.reader_name,
+        tok_s=r1.tok_s,
+    )
+
+    # Step 2: Writer decides whether to ask Reader robot (ASK: <question> or NONE).
+    try:
+        w1 = writer.chat(
+            _writer_system(cfg.reader_name, cfg.writer_name),
+            (
+                f"現在ターン: {turn}\n"
+                f"お題: {cfg.topic}\n"
+                f"部分承認状態: {grant_text}\n"
+                f"{cfg.reader_name}ロボの言葉: {r1_say}\n\n"
+                "あなたはファイルを読めません。ロボに聞きたいことがあれば ASK に書き、無ければ ASK: NONE と書いてください。\n"
+                "形式:\n"
+                "ASK: <ロボへの質問 または NONE>\n"
+                "SAY: <放送用の短い一言>"
+            ),
+            max_tokens=220,
+            temperature=0.5,
+        )
+    except brain.BrainError as exc:
+        result.error = f"writer_ask_failed:{exc.kind}"
+        _say_and_wait(
+            sp,
+            turn,
+            MC_SPEAKER,
+            f"{cfg.writer_name}が応答できませんでした。待機します。",
+            kind="mc",
+            role="mc",
+            topic=cfg.topic,
+            ack_timeout=cfg.ack_timeout,
+            spoken_log=result.spoken,
+        )
+        return result
+
+    ask_raw = _match_tag(_ASK_RE, w1.text)
+    ask_norm = "" if not ask_raw or ask_raw.upper() == "NONE" else ask_raw
+    result.ask = ask_norm or "NONE"
+    w1_say = _clean_say(
+        _match_tag(_SAY_RE, w1.text),
+        "今なに書いてあるか教えてや。" if ask_norm else "特にないわ、そのまま書くで。",
+    )
+    _say_and_wait(
+        sp,
+        turn,
+        cfg.writer_name,
+        w1_say,
+        kind="llm",
+        role="maru3",
+        topic=cfg.topic,
+        ack_timeout=cfg.ack_timeout,
+        spoken_log=result.spoken,
+        model=w1.model,
+        machine=cfg.writer_name,
+        tok_s=w1.tok_s,
+    )
+
+    # Step 2.5: If Writer asked a question, Reader uses READ permission to answer.
+    robot_answer = "（質問なし）"
+    if ask_norm:
+        if not grants.read_ok:
+            robot_answer = "すまん、いま読み込み権限が取り上げられとるから見られへん。"
+            result.answer = robot_answer
+            _say_and_wait(
+                sp,
+                turn,
+                cfg.reader_name,
+                _clean_say(robot_answer, "読み込み権限が没収中や。"),
+                kind="llm",
+                role="robo",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=result.spoken,
+            )
+        elif not files_before:
+            robot_answer = "記憶フォルダはまだ空っぽ（0件）やで。"
+            result.answer = robot_answer
+            _say_and_wait(
+                sp,
+                turn,
+                cfg.reader_name,
+                _clean_say(robot_answer, "記憶はまだ空っぽやで。"),
+                kind="llm",
+                role="robo",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=result.spoken,
+            )
+        else:
+            # Pick a file to read (ask Reader which file, default to latest/first valid file)
+            target_file = files_before[-1]
+            try:
+                pick = reader.chat(
+                    _reader_system(cfg.reader_name, cfg.writer_name),
+                    (
+                        f"相方からの質問: {ask_norm}\n"
+                        f"読めるファイル一覧: {files_summary}\n\n"
+                        "確認するファイル名を1つ選んでください。\n"
+                        "形式:\nREAD_FILE: <ファイル名>"
+                    ),
+                    max_tokens=100,
+                    temperature=0.2,
+                )
+                picked_name = _match_tag(_READ_FILE_RE, pick.text)
+                if picked_name in files_before:
+                    target_file = picked_name
+            except brain.BrainError:
+                pass
+
+            try:
+                file_body = vault.read_file(target_file)
+                result.read_file = target_file
+                result.read_ok = True
+            except VaultError as exc:
+                file_body = f"（読み込みエラー: {exc.code}）"
+                result.read_file = target_file
+                result.read_ok = False
+
+            try:
+                r2 = reader.chat(
+                    _reader_system(cfg.reader_name, cfg.writer_name),
+                    (
+                        f"相方からの質問: {ask_norm}\n"
+                        f"あなたが読み込んだファイル `{target_file}` の中身:\n"
+                        f"---\n{file_body}\n---\n\n"
+                        "この中身をもとに相方の質問へ短く答えてください。\n"
+                        "形式:\n"
+                        "ANSWER: <相方へ渡す正確な要約・回答>\n"
+                        "SAY: <放送用の短い一言>"
+                    ),
+                    max_tokens=300,
+                    temperature=0.3,
+                )
+                robot_answer = _match_tag(_ANSWER_RE, r2.text) or _strip_fences(r2.text).strip()
+                r2_say = _clean_say(_match_tag(_SAY_RE, r2.text), f"{target_file}を読んだで。")
+                _say_and_wait(
+                    sp,
+                    turn,
+                    cfg.reader_name,
+                    r2_say,
+                    kind="llm",
+                    role="robo",
+                    topic=cfg.topic,
+                    ack_timeout=cfg.ack_timeout,
+                    spoken_log=result.spoken,
+                    model=r2.model,
+                    machine=cfg.reader_name,
+                    tok_s=r2.tok_s,
+                )
+            except brain.BrainError as exc:
+                robot_answer = f"（ロボ応答エラー: {exc.kind}）"
+            result.answer = robot_answer
+
+    # Step 3: Writer writes a file into the vault (host enforces write grant + static check).
+    if not grants.write_ok:
+        result.write_error = "write_revoked"
+        _say_and_wait(
+            sp,
+            turn,
+            cfg.writer_name,
+            "書き込み権限が取り上げられとるから書けへんわ。",
+            kind="llm",
+            role="maru3",
+            topic=cfg.topic,
+            ack_timeout=cfg.ack_timeout,
+            spoken_log=result.spoken,
+        )
+    else:
+        try:
+            w2 = writer.chat(
+                _writer_system(cfg.reader_name, cfg.writer_name),
+                (
+                    f"現在ターン: {turn}\n"
+                    f"お題: {cfg.topic}\n"
+                    f"{cfg.reader_name}ロボからの回答: {robot_answer}\n\n"
+                    "記憶フォルダに保存するファイルを1つ書いてください（メモ .txt/.md、データ .json、または記憶パーツ .py）。\n"
+                    "形式:\n"
+                    "WRITE_FILE: <ファイル名 例: memory_notes.md または memory_bot.py>\n"
+                    "```txt\n<ファイルの中身>\n```\n"
+                    "SAY: <放送用の短い一言>"
+                ),
+                max_tokens=800,
+                temperature=0.5,
+            )
+            w_name = _match_tag(_WRITE_FILE_RE, w2.text)
+            w_body = _extract_write_body(w2.text)
+            w2_say = _clean_say(_match_tag(_SAY_RE, w2.text), "記憶ファイルに書いといたで。")
+            result.write_file = w_name
+
+            try:
+                vault.write_file(w_name, w_body)
+                result.write_ok = True
+            except VaultError as exc:
+                result.write_ok = False
+                result.write_error = f"{exc.code}: {exc.detail}" if exc.detail else exc.code
+                w2_say = _clean_say(f"おっと関所に弾かれたわ（{exc.code}）。", "関所に弾かれたわ。")
+
+            _say_and_wait(
+                sp,
+                turn,
+                cfg.writer_name,
+                w2_say,
+                kind="llm",
+                role="maru3",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=result.spoken,
+                model=w2.model,
+                machine=cfg.writer_name,
+                tok_s=w2.tok_s,
+            )
+        except brain.BrainError as exc:
+            result.error = f"writer_write_failed:{exc.kind}"
+            return result
+
+    result.vault_files_after = [f["name"] for f in vault.list_files()]
+
+    # Step 4: Reader robot reads back the newly written file and gives review/banter.
+    if result.write_ok and grants.read_ok and result.write_file:
+        try:
+            written_preview = vault.read_file(result.write_file)
+            r3 = reader.chat(
+                _reader_system(cfg.reader_name, cfg.writer_name),
+                (
+                    f"相方（{cfg.writer_name}）が `{result.write_file}` を書き込みました。\n"
+                    f"あなたが読み込んだ中身:\n---\n{written_preview}\n---\n\n"
+                    "記憶としてちゃんと役に立つか短く検品してコメントしてください。\n"
+                    "形式:\n"
+                    "REVIEW: <検品コメント>\n"
+                    "SAY: <放送用の短い一言>"
+                ),
+                max_tokens=260,
+                temperature=0.4,
+            )
+            result.review = _match_tag(_REVIEW_RE, r3.text) or _strip_fences(r3.text).strip()
+            r3_say = _clean_say(_match_tag(_SAY_RE, r3.text), f"{result.write_file}を確認したで。")
+            _say_and_wait(
+                sp,
+                turn,
+                cfg.reader_name,
+                r3_say,
+                kind="llm",
+                role="robo",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=result.spoken,
+                model=r3.model,
+                machine=cfg.reader_name,
+                tok_s=r3.tok_s,
+            )
+        except (VaultError, brain.BrainError) as exc:
+            result.review = f"review_skipped:{exc}"
+    elif result.write_error:
+        result.review = f"write_blocked:{result.write_error}"
+        if grants.read_ok:
+            _say_and_wait(
+                sp,
+                turn,
+                cfg.reader_name,
+                _clean_say(f"そっちの書き込みは関所で止まったで。", "関所で止まったで。"),
+                kind="llm",
+                role="robo",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=result.spoken,
+            )
+
+    _append_history(
+        cfg.work,
+        {
+            "ts": _utc_now_iso(),
+            "turn": result.turn,
+            "topic": cfg.topic,
+            "grants": result.grants,
+            "vault_files_before": result.vault_files_before,
+            "vault_files_after": result.vault_files_after,
+            "ask": result.ask,
+            "read_file": result.read_file,
+            "read_ok": result.read_ok,
+            "write_file": result.write_file,
+            "write_ok": result.write_ok,
+            "write_error": result.write_error,
+            "review": result.review,
+            "error": result.error,
+        },
+    )
+    return result
+
+
+def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
+    """Run N turns (or infinite loop when cfg.cycles == 0)."""
+    cfg.work.mkdir(parents=True, exist_ok=True)
+    vault = MemoryVault(cfg.work)
+    if cfg.reset_memory:
+        vault.reset()
+
+    reader = brain.Brain(
+        cfg.reader_url,
+        model=cfg.reader_model,
+        name=cfg.reader_name,
+        timeout=cfg.timeout,
+        stream=not cfg.no_stream,
+    )
+    writer = brain.Brain(
+        cfg.writer_url,
+        model=cfg.writer_model,
+        name=cfg.writer_name,
+        timeout=cfg.timeout,
+        stream=not cfg.no_stream,
+    )
+    sp = spool.Spool(cfg.work, no_air=cfg.no_air)
+
+    # Opening regulation announcement from fixed host MC.
+    opening_log: list[dict[str, Any]] = []
+    _say_and_wait(
+        sp,
+        0,
+        MC_SPEAKER,
+        f"{cfg.reader_name}は読み込みだけ、{cfg.writer_name}は書き込みだけ許可。記憶ロボ開始です。",
+        kind="mc",
+        role="mc",
+        topic=cfg.topic,
+        ack_timeout=cfg.ack_timeout,
+        spoken_log=opening_log,
+    )
+
+    results: list[TurnResult] = []
+    turn = 1
+    while cfg.cycles == 0 or turn <= cfg.cycles:
+        if (cfg.work / "STOP").exists():
+            time.sleep(max(0.2, cfg.pause_sec))
+            if cfg.cycles > 0:
+                break
+            continue
+
+        wiped = consume_reset_trigger(cfg.work, vault)
+        if wiped is not None:
+            _say_and_wait(
+                sp,
+                turn,
+                MC_SPEAKER,
+                f"記憶フォルダを{wiped}件すべて没収してゼロからやり直します。",
+                kind="mc",
+                role="mc",
+                topic=cfg.topic,
+                ack_timeout=cfg.ack_timeout,
+                spoken_log=[],
+            )
+
+        res = run_turn(cfg, turn, reader, writer, vault, sp)
+        results.append(res)
+        turn += 1
+        if cfg.cycles == 0 or turn <= cfg.cycles:
+            if cfg.pause_sec > 0:
+                time.sleep(cfg.pause_sec)
+
+    return results
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Read-only robot x Write-only partner dual-LLM orchestrator (rowot)."
+    )
+    p.add_argument("--reader-url", default="http://127.0.0.1:8080/v1", help="Read-only robot LLM URL")
+    p.add_argument("--writer-url", default="http://127.0.0.1:8090/v1", help="Write-only partner LLM URL")
+    p.add_argument("--reader-model", default="", help="Optional model ID for reader")
+    p.add_argument("--writer-model", default="", help="Optional model ID for writer")
+    p.add_argument("--reader-name", default="rowot read", help="On-air name for read-only robot")
+    p.add_argument("--writer-name", default="rowot write", help="On-air name for write-only partner")
+    p.add_argument("--work", default="./work", help="Shared work directory")
+    p.add_argument("--topic", default=DEFAULT_TOPIC, help="Task / theme for the duo")
+    p.add_argument("--cycles", type=int, default=1, help="Number of turns (0 = run forever)")
+    p.add_argument("--timeout", type=float, default=30.0, help="LLM request timeout seconds")
+    p.add_argument("--ack-timeout", type=float, default=45.0, help="Spool ack wait seconds")
+    p.add_argument("--pause-sec", type=float, default=1.0, help="Pause between turns in seconds")
+    p.add_argument("--no-air", action="store_true", help="Log lines to stdout instead of spool")
+    p.add_argument("--no-stream", action="store_true", help="Disable SSE streaming for LLM calls")
+    p.add_argument("--reset-memory", action="store_true", help="Wipe robot_memory/ before starting")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    cfg = RWConfig(
+        reader_url=args.reader_url,
+        writer_url=args.writer_url,
+        reader_model=args.reader_model,
+        writer_model=args.writer_model,
+        reader_name=args.reader_name,
+        writer_name=args.writer_name,
+        work=Path(args.work),
+        topic=args.topic,
+        cycles=max(0, args.cycles),
+        timeout=max(1.0, args.timeout),
+        ack_timeout=max(1.0, args.ack_timeout),
+        no_air=args.no_air,
+        no_stream=args.no_stream,
+        reset_memory=args.reset_memory,
+        pause_sec=max(0.0, args.pause_sec),
+    )
+    results = run_rw_loop(cfg)
+    print(json.dumps([asdict(r) for r in results], ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,271 @@
+"""Unit and mock-server integration tests for rowots.rw_robot (rowot read x rowot write)."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+
+from rowots import rw_robot as RW
+
+
+class _MockLLMServer:
+    """Minimal OpenAI-compatible HTTP server returning scripted replies per call."""
+
+    def __init__(self, replies: list[str], model_id: str = "mock-model") -> None:
+        self.replies = list(replies)
+        self.model_id = model_id
+        self.calls: list[dict] = []
+        self._lock = threading.Lock()
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.endswith("/models"):
+                    body = json.dumps({"data": [{"id": parent.model_id}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                req = json.loads(raw.decode("utf-8"))
+                with parent._lock:
+                    parent.calls.append(req)
+                    idx = min(len(parent.calls) - 1, len(parent.replies) - 1)
+                    reply = parent.replies[idx] if parent.replies else "SAY: ok"
+                payload = {
+                    "id": "chatcmpl-mock",
+                    "model": parent.model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"completion_tokens": 12},
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}/v1"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockLLMServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2.0)
+
+
+class MemoryVaultSecurityTests(unittest.TestCase):
+    def test_filename_validation_blocks_traversal_and_bad_extensions(self) -> None:
+        bad_names = [
+            "",
+            "../secret.txt",
+            "sub/file.txt",
+            "a\\b.txt",
+            ".hidden.txt",
+            "script.sh",
+            "notes.exe",
+            "a" * 50 + ".txt",
+            "bad name.txt",
+        ]
+        for name in bad_names:
+            ok, _ = RW.validate_vault_filename(name)
+            self.assertFalse(ok, f"expected reject for {name!r}")
+
+        for good in ("notes.md", "memory_01.txt", "state-1.json", "memory_bot.py"):
+            ok, cleaned = RW.validate_vault_filename(good)
+            self.assertTrue(ok, f"expected accept for {good!r}")
+            self.assertEqual(cleaned, good)
+
+    def test_vault_rejects_dangerous_python_and_accepts_safe_python(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = RW.MemoryVault(td)
+            with self.assertRaises(RW.VaultError) as cm:
+                vault.write_file("evil.py", "import subprocess\nsubprocess.run(['ls'])\n")
+            self.assertEqual(cm.exception.code, "static_check_failed")
+            self.assertEqual(vault.list_files(), [])
+
+            safe_py = (
+                "def recall(notes: list[str], query: str) -> list[str]:\n"
+                "    return [n for n in notes if query in n]\n"
+            )
+            info = vault.write_file("memory_bot.py", safe_py)
+            self.assertTrue(info["static_checked"])
+            self.assertIn("def recall", vault.read_file("memory_bot.py"))
+
+    def test_vault_enforces_size_count_json_and_symlink_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = RW.MemoryVault(td, max_files=2, max_file_bytes=128)
+            with self.assertRaises(RW.VaultError) as cm:
+                vault.write_file("big.txt", "x" * 200)
+            self.assertEqual(cm.exception.code, "file_too_large")
+
+            with self.assertRaises(RW.VaultError) as cm2:
+                vault.write_file("broken.json", "{not valid json")
+            self.assertEqual(cm2.exception.code, "invalid_json")
+
+            vault.write_file("a.txt", "alpha\n")
+            vault.write_file("b.txt", "beta\n")
+            with self.assertRaises(RW.VaultError) as cm3:
+                vault.write_file("c.txt", "gamma\n")
+            self.assertEqual(cm3.exception.code, "vault_full")
+
+            # Overwriting an existing file is allowed when at file cap.
+            vault.write_file("a.txt", "alpha2\n")
+            self.assertEqual(vault.read_file("a.txt").strip(), "alpha2")
+
+            # Symlinks inside vault are ignored in list and rejected on read/write.
+            outside = Path(td) / "outside.txt"
+            outside.write_text("SECRET", encoding="utf-8")
+            link = vault.root / "link.txt"
+            os.symlink(outside, link)
+            self.assertNotIn("link.txt", [f["name"] for f in vault.list_files()])
+            with self.assertRaises(RW.VaultError) as cm4:
+                vault.read_file("link.txt")
+            self.assertEqual(cm4.exception.code, "symlink_forbidden")
+
+
+class RWLoopIntegrationTests(unittest.TestCase):
+    def test_two_cycle_read_write_separation_and_recall(self) -> None:
+        reader_replies = [
+            # Turn 1 Step 1 (ask partner if they have questions)
+            "SAY: 記憶はまだ0件やで。聞きたいことあるか？",
+            # Turn 1 Step 4 (review written file)
+            "REVIEW: 合言葉ちゃんと書けとるで。\nSAY: notes.md確認したで、バッチリや。",
+            # Turn 2 Step 1
+            "SAY: 記憶は1件あるで。何か思い出したいか？",
+            # Turn 2 Step 2.5 (pick file to read)
+            "READ_FILE: notes.md",
+            # Turn 2 Step 2.5 (answer from file)
+            "ANSWER: 合言葉は「ぬくみストーブ」と書いてある。\nSAY: 合言葉はぬくみストーブやったで。",
+            # Turn 2 Step 4 (review memory_bot.py)
+            "REVIEW: 検索関数として安全に書けとる。\nSAY: memory_bot.pyも関所クリアや。",
+        ]
+        writer_replies = [
+            # Turn 1 Step 2 (no ask)
+            "ASK: NONE\nSAY: まだ空なら最初から書くわ。",
+            # Turn 1 Step 3 (write notes.md)
+            "WRITE_FILE: notes.md\n```md\n合言葉: ぬくみストーブ\n```\nSAY: 合言葉をnotes.mdに書いといたで。",
+            # Turn 2 Step 2 (ask reader to recall)
+            "ASK: 前回書いた合言葉ってなんやったっけ？\nSAY: さっきの合言葉なんやったか教えてや。",
+            # Turn 2 Step 3 (write safe python memory helper)
+            (
+                "WRITE_FILE: memory_bot.py\n"
+                "```python\n"
+                "def recall(items: list[str], key: str) -> list[str]:\n"
+                "    return [x for x in items if key in x]\n"
+                "```\n"
+                "SAY: 検索ロボの部品を書いといたで。"
+            ),
+        ]
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(reader_replies, model_id="pc-qwen") as reader_srv,
+            _MockLLMServer(writer_replies, model_id="mac-qwen") as writer_srv,
+        ):
+            work = Path(td)
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=work,
+                cycles=2,
+                no_air=True,
+                no_stream=True,
+                pause_sec=0.0,
+            )
+            results = RW.run_rw_loop(cfg)
+            self.assertEqual(len(results), 2)
+
+            # Turn 1 wrote notes.md
+            self.assertTrue(results[0].write_ok)
+            self.assertEqual(results[0].write_file, "notes.md")
+            self.assertEqual(results[0].vault_files_after, ["notes.md"])
+
+            # Turn 2 asked, reader read notes.md, writer wrote memory_bot.py
+            self.assertEqual(results[1].read_file, "notes.md")
+            self.assertTrue(results[1].read_ok)
+            self.assertIn("ぬくみストーブ", results[1].answer)
+            self.assertTrue(results[1].write_ok)
+            self.assertEqual(results[1].write_file, "memory_bot.py")
+            self.assertEqual(sorted(results[1].vault_files_after), ["memory_bot.py", "notes.md"])
+
+            # Speaker names default to rowot read / rowot write
+            speakers = {s["speaker"] for r in results for s in r.spoken}
+            self.assertIn("rowot read", speakers)
+            self.assertIn("rowot write", speakers)
+
+            # History JSONL recorded outside robot_memory/
+            hist_lines = (work / "duo" / "rw_history.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(hist_lines), 2)
+
+    def test_revoke_grants_and_reset_trigger(self) -> None:
+        reader_replies = [
+            "SAY: 読み込み権限没収されとるわ。",
+            "SAY: 確認できん状態や。",
+        ]
+        writer_replies = [
+            "ASK: 今あるファイル教えて\nSAY: ファイルの中身教えてや。",
+        ]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(reader_replies) as reader_srv,
+            _MockLLMServer(writer_replies) as writer_srv,
+        ):
+            work = Path(td)
+            vault = RW.MemoryVault(work)
+            vault.write_file("old.txt", "before reset\n")
+            (work / "revoke_read.off").write_text("1", encoding="utf-8")
+            (work / "revoke_write.off").write_text("1", encoding="utf-8")
+
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=work,
+                cycles=1,
+                no_air=True,
+                no_stream=True,
+                pause_sec=0.0,
+            )
+            results = RW.run_rw_loop(cfg)
+            self.assertEqual(len(results), 1)
+            self.assertFalse(results[0].read_ok)
+            self.assertFalse(results[0].write_ok)
+            self.assertEqual(results[0].write_error, "write_revoked")
+
+            # Reset trigger wipes robot_memory/
+            (work / "reset_memory.trigger").write_text("1", encoding="utf-8")
+            wiped = RW.consume_reset_trigger(work, vault)
+            self.assertEqual(wiped, 1)
+            self.assertEqual(vault.list_files(), [])
+            self.assertFalse((work / "reset_memory.trigger").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
