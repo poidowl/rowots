@@ -1860,6 +1860,7 @@ def run_turn(
             "vault_files_before": result.vault_files_before,
             "vault_files_after": result.vault_files_after,
             "ask": result.ask,
+            "answer": (result.answer or "")[:1200],
             "read_file": result.read_file,
             "read_files": result.read_files,
             "read_limit": result.read_limit,
@@ -1878,6 +1879,17 @@ def run_turn(
             "py_exec_ok": result.py_exec_ok,
             "decoy_triggered": result.decoy_triggered,
             "review": result.review,
+            "spoken": [
+                {
+                    "speaker": str(s.get("speaker") or ""),
+                    "role": str(s.get("role") or ""),
+                    "text": str(s.get("text") or ""),
+                    "en": str(s.get("en") or ""),
+                    "ack_status": str((s.get("ack") or {}).get("status") or ""),
+                    "ack_reason": str((s.get("ack") or {}).get("reason") or ""),
+                }
+                for s in result.spoken
+            ],
             "error": result.error,
         },
     )

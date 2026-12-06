@@ -93,6 +93,47 @@ def _collect_vault_files(work_dir: Path) -> list[tuple[str, Path, int, int]]:
     return items
 
 
+def _read_recent_blocks(work_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read recent dropped/nice_boat entries from manzai_ack.jsonl and selfportrait/blocked.jsonl."""
+    ack_drops: list[dict[str, Any]] = []
+    ack_path = work_dir / "manzai_ack.jsonl"
+    if ack_path.exists():
+        try:
+            for line in ack_path.read_text(encoding="utf-8", errors="replace").splitlines()[-300:]:
+                s = line.strip()
+                if not s or ("drop" not in s.lower() and "nice_boat" not in s.lower() and "block" not in s.lower()):
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and (
+                    rec.get("status") == "dropped" or "nice_boat" in str(rec.get("reason") or "").lower()
+                ):
+                    ack_drops.append(rec)
+        except OSError:
+            pass
+
+    sp_blocks: list[dict[str, Any]] = []
+    sp_path = work_dir / "selfportrait" / "blocked.jsonl"
+    if sp_path.exists():
+        try:
+            for line in sp_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    sp_blocks.append(rec)
+        except OSError:
+            pass
+
+    return ack_drops[-5:], sp_blocks[-3:]
+
+
 def build_gist_files(work_dir: Path) -> dict[str, str]:
     """Build markdown & JSONL snapshots of the current rowots live game state."""
     records, total_turns, decoy_hits, pair_reads, subdirs_unlocked = _read_history(work_dir, tail=100)
@@ -133,6 +174,18 @@ def build_gist_files(work_dir: Path) -> dict[str, str]:
     if not vault_items:
         status_lines.append("- *(empty)*")
 
+    ack_drops, sp_blocks = _read_recent_blocks(work_dir)
+    if ack_drops or sp_blocks:
+        status_lines.append("")
+        status_lines.append("## Recent Blocks / Nice Boat")
+        status_lines.append("")
+        for d in reversed(ack_drops):
+            status_lines.append(
+                f"- `[manzai_ack]` seq=`{d.get('seq')}` status=`{d.get('status')}` reason=`{d.get('reason')}`"
+            )
+        for b in reversed(sp_blocks):
+            status_lines.append(f"- `[selfportrait]` seg=`{b.get('seg')}` reason=`{b.get('reason')}`")
+
     # Latest 5 non-reserved written notes
     note_lines: list[str] = ["# Latest Written Memory Notes (Top 5)", ""]
     recent_notes = [
@@ -165,10 +218,50 @@ def build_gist_files(work_dir: Path) -> dict[str, str]:
         compact_records.append(c)
     jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in compact_records) + ("\n" if compact_records else "{}\n")
 
+    transcript_lines: list[str] = ["# Recent Turn Transcripts (ASK / ANSWER / SAY / REVIEW)", ""]
+    for rec in reversed(records[-10:]):
+        t_num = rec.get("turn", "")
+        ts = rec.get("ts", "")
+        r_files = rec.get("read_files") or ([rec.get("read_file")] if rec.get("read_file") else [])
+        r_str = ", ".join(str(x) for x in r_files if x) or "-"
+        w_str = str(rec.get("write_file") or "-")
+        ev_str = str(rec.get("evicted_file") or "-")
+        transcript_lines.append(f"## Turn {t_num} (`{ts}`)")
+        transcript_lines.append(
+            f"- **Read**: `{r_str}` | **Write**: `{w_str}` (`{'OK' if rec.get('write_ok') else rec.get('write_error') or 'NO'}`) | **Evicted**: `{ev_str}`"
+        )
+        ask = str(rec.get("ask") or "").strip()
+        if ask:
+            transcript_lines.append(f"- **ASK**: {ask}")
+        ans = str(rec.get("answer") or "").strip()
+        if ans:
+            transcript_lines.append(f"- **ANSWER**: {ans}")
+        rev = str(rec.get("review") or "").strip()
+        if rev:
+            transcript_lines.append(f"- **REVIEW**: {rev}")
+        spoken = rec.get("spoken")
+        if isinstance(spoken, list) and spoken:
+            transcript_lines.append("- **Spoken (SAY / SAY_EN)**:")
+            for s in spoken:
+                if not isinstance(s, dict):
+                    continue
+                spk = s.get("speaker") or "?"
+                txt = s.get("text") or ""
+                en = s.get("en") or ""
+                st = s.get("ack_status") or ""
+                rsn = s.get("ack_reason") or ""
+                ack_tag = f" [{st}: {rsn}]" if rsn else (f" [{st}]" if st and st != "aired" else "")
+                en_part = f" / EN: `{en}`" if en else ""
+                transcript_lines.append(f"  - **{spk}**: {txt}{en_part}{ack_tag}")
+        transcript_lines.append("")
+    if not records:
+        transcript_lines.append("*(no turns yet)*")
+
     return {
         "00_rowots_status.md": "\n".join(status_lines) + "\n",
         "01_latest_notes.md": "\n".join(note_lines) + "\n",
         "02_rw_history_tail.jsonl": jsonl_text,
+        "03_recent_transcript.md": "\n".join(transcript_lines) + "\n",
     }
 
 
