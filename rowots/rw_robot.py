@@ -1292,8 +1292,9 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"相方からの質問: {ask_norm}\n"
+                        f"記憶フォルダのファイル一覧（{len(files_before)}件）: {files_summary}\n"
                         f"あなたが読み込んだファイル:\n{combined_bodies}\n\n"
-                        "この中身をもとに相方の質問へ短く答えてください。\n"
+                        "この一覧と中身をもとに相方の質問へ短く答えてください。\n"
                         "形式:\n"
                         "ANSWER: <相方へ渡す正確な要約・回答>\n"
                         "SAY: <放送用の短い一言>\n"
