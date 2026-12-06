@@ -566,6 +566,52 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertTrue(any("105ターン" in ja and "32個" in ja for ja, _ in lines))
             self.assertTrue(any("2回踏破" in ja for ja, _ in lines))
 
+    def test_publish_left_panel_splits_ask_answer_and_progress_card(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            cfg = RW.RWConfig(work=work, no_air=False)
+            grants = RW.Grants(read_ok=True, write_ok=True)
+            RW._publish_left_panel(
+                cfg,
+                turn=42,
+                grants=grants,
+                files=["a.md", "memories/m1.md", "memories/m2.md", "logs/l1.md"],
+                read_limit=2,
+                decoy_hits=3,
+                subdirs_unlocked=True,
+                read_sees_subdirs=True,
+                pair_reads=1,
+                py_exec_unlocked=False,
+                read_files=["memories/m1.md"],
+                write_file="logs/turn42.md",
+                write_ok=True,
+                evicted_file="old.txt",
+                ask="今のフォルダ状況どうなっとる？",
+                answer="直下1件とサブフォルダ3件やで！",
+                review="ちゃんと整理できとるやん。",
+                phase="TURN DONE",
+            )
+            ev_path = work / "selfportrait" / "events.jsonl"
+            self.assertTrue(ev_path.exists())
+            events = [json.loads(line) for line in ev_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(events[0]["t"], "start")
+            self.assertEqual(events[0]["fmt"], "coop")
+            self.assertEqual(events[0]["left_style"], "big_scroll")
+            card_texts = [e["text"] for e in events if e.get("t") == "line" and e.get("card") is True]
+            left_texts = [e["text"] for e in events if e.get("t") == "line" and not e.get("card")]
+            # Centre column: Japanese game progress dashboard
+            self.assertTrue(any("TURN 42" in t and "ターン完了" in t for t in card_texts))
+            self.assertTrue(any("2冊読込解禁" in t for t in card_texts))
+            self.assertTrue(any("全閲覧OK" in t for t in card_texts))
+            self.assertTrue(any("計4件" in t and "memories:2" in t for t in card_texts))
+            self.assertTrue(any("走馬灯" in t and "old.txt" in t for t in card_texts))
+            # Left column: ASK, ANSWER, and REVIEW for big-font scrolling
+            self.assertTrue(any(t.startswith("[ASK]") for t in left_texts))
+            self.assertTrue(any("今のフォルダ状況どうなっとる？" in t for t in left_texts))
+            self.assertTrue(any(t.startswith("[ANSWER]") and "memories/m1.md" in t for t in left_texts))
+            self.assertTrue(any("直下1件とサブフォルダ3件やで！" in t for t in left_texts))
+            self.assertTrue(any(t.startswith("[REVIEW]") for t in left_texts))
+
     def test_gist_command_parsing_and_cloud_intervention(self) -> None:
         self.assertEqual(RW.gist_sync.parse_gist_command("/revoke_read"), ("/revoke_read", "", ""))
         self.assertEqual(
