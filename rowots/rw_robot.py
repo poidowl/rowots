@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import threading
 import time
@@ -491,11 +492,54 @@ def check_grants(work_dir: Path) -> Grants:
     )
 
 
+def archive_run_state(work_dir: Path, vault: MemoryVault) -> Path | None:
+    """Snapshot `robot_memory/`, `duo/rw_history.jsonl`, and `manzai_ack.jsonl` into `<work>/archives/run_<ts>/`."""
+    hist_path = work_dir / "duo" / "rw_history.jsonl"
+    has_files = bool(vault.list_files(include_subdirs=True))
+    has_hist = hist_path.exists() and hist_path.stat().st_size > 0
+    if not has_files and not has_hist:
+        return None
+
+    ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    arch_root = work_dir / "archives"
+    arch_root.mkdir(parents=True, exist_ok=True)
+    arch_dir = arch_root / f"run_{ts}"
+    idx = 2
+    while arch_dir.exists():
+        arch_dir = arch_root / f"run_{ts}_{idx}"
+        idx += 1
+    arch_dir.mkdir(parents=True, exist_ok=True)
+
+    if vault.root.is_dir():
+        try:
+            shutil.copytree(vault.root, arch_dir / "robot_memory", dirs_exist_ok=True)
+        except OSError:
+            pass
+
+    if hist_path.exists():
+        try:
+            (arch_dir / "duo").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(hist_path, arch_dir / "duo" / "rw_history.jsonl")
+            hist_path.unlink()
+        except OSError:
+            pass
+
+    ack_path = work_dir / "manzai_ack.jsonl"
+    if ack_path.exists():
+        try:
+            shutil.copy2(ack_path, arch_dir / "manzai_ack.jsonl")
+        except OSError:
+            pass
+
+    return arch_dir
+
+
 def consume_reset_trigger(work_dir: Path, vault: MemoryVault) -> int | None:
-    """If `<work>/reset_memory.trigger` exists, wipe vault and remove trigger."""
+    """If `<work>/reset_memory.trigger` exists, archive state, wipe vault, and remove trigger."""
     trig = work_dir / "reset_memory.trigger"
     if not trig.exists():
         return None
+    archive_run_state(work_dir, vault)
     removed = vault.reset()
     try:
         trig.unlink()
@@ -1744,6 +1788,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         allow_subdirs=subdirs_unlocked,
     )
     if cfg.reset_memory:
+        archive_run_state(cfg.work, vault)
         vault.reset()
     if cfg.decoy:
         vault.seed_decoy()
@@ -1829,19 +1874,26 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
             wiped = consume_reset_trigger(cfg.work, vault)
             if wiped is not None:
                 last_evicted = None
+                decoy_hits = 0
+                read_limit = 1
+                pair_reads = 0
+                py_exec_unlocked = False
+                vault.allow_subdirs = False
+                read_sees_subdirs = False
+                turn = 1
                 if cfg.decoy:
                     vault.seed_decoy()
                 _say_and_wait(
                     sp,
                     turn,
                     MC_SPEAKER,
-                    f"記憶フォルダを{wiped}件すべて没収してゼロからやり直します。",
+                    f"記憶フォルダを{wiped}件すべてアーカイブ退避してゼロからやり直します。",
                     kind="mc",
                     role="mc",
                     topic=cfg.topic,
                     ack_timeout=cfg.ack_timeout,
                     spoken_log=[],
-                    en=f"Wiped all {wiped} files in memory vault. Starting over from zero!",
+                    en=f"Archived all {wiped} files and history. Starting a fresh run from zero!",
                 )
 
             mc_filler.update_state(
