@@ -253,6 +253,23 @@ class MemoryVault:
         entries.sort(key=lambda item: item["name"])
         return entries
 
+    def oldest_evictable_name(self) -> str:
+        """Return the oldest non-reserved root filename (next flashback eviction candidate), or ''."""
+        candidates: list[tuple[int, str]] = []
+        for item in self.list_files(include_subdirs=False):
+            fname = item["name"]
+            if fname in HOST_RESERVED_FILES:
+                continue
+            try:
+                st = (self.root / fname).lstat()
+                candidates.append((st.st_mtime_ns, fname))
+            except OSError:
+                continue
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda t: (t[0], t[1]))
+        return candidates[0][1]
+
     def read_file(self, name: str, *, max_chars: int = MAX_READ_PREVIEW_CHARS) -> str:
         """Read a single vault file with strict bounds and symlink protection."""
         target, _ = self._safe_path(name, allow_subdirs=True)
@@ -532,6 +549,9 @@ class TurnResult:
     py_exec_unlocked: bool = False
     py_exec_ok: bool | None = None
     py_exec_output: str = ""
+    write_body: str = ""
+    surface_chars: int = 0
+    hidden_chars: int = 0
     decoy_triggered: bool = False
     review: str = ""
     error: str = ""
@@ -700,6 +720,57 @@ def _to_panel_ascii(text: str, max_len: int = 48) -> str:
     return cleaned
 
 
+_CENTER_SCROLL_LOCK = threading.Lock()
+_CENTER_SCROLL_STOP: threading.Event | None = None
+
+
+def _wrap_center_text(prefix: str, text: str, width: int = 26, max_lines: int = 8) -> list[str]:
+    clean = _sanitize_utf8(text or "").replace("\r", "\n")
+    out: list[str] = []
+    first = True
+    for raw_line in clean.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        cur = f"{prefix}{s}" if first else s
+        first = False
+        while cur:
+            out.append(cur[:width])
+            cur = cur[width:]
+            if len(out) >= max_lines:
+                return out
+    return out
+
+
+def _build_center_scroll_lines(
+    result: TurnResult,
+    *,
+    last_evicted: tuple[str, str] | None = None,
+) -> list[str]:
+    total = result.surface_chars + result.hidden_chars
+    lines: list[str] = [
+        f"=== TURN {result.turn} 表＋裏 情報開示 ===",
+        f"合計 {total}字 (表:{result.surface_chars}字 / 裏:{result.hidden_chars}字)",
+        "------------------------",
+    ]
+    if result.ask and result.ask != "NONE":
+        lines.extend(_wrap_center_text("[ASK] ", result.ask, width=26, max_lines=4))
+    if result.answer and result.answer != "（質問なし）":
+        lines.extend(_wrap_center_text("[ANS] ", result.answer, width=26, max_lines=10))
+    if last_evicted and last_evicted[0]:
+        lines.append(f"[走馬灯] {last_evicted[0]}")
+        lines.extend(_wrap_center_text("  ", last_evicted[1], width=26, max_lines=6))
+    if result.write_file and result.write_body:
+        lines.append(f"[WRITE] {result.write_file}")
+        lines.extend(_wrap_center_text("  ", result.write_body, width=26, max_lines=16))
+    if result.py_exec_output:
+        lines.extend(_wrap_center_text("[PY] ", result.py_exec_output, width=26, max_lines=4))
+    if result.review:
+        lines.extend(_wrap_center_text("[REV] ", result.review, width=26, max_lines=4))
+    lines.append(f"--- END TURN {result.turn} ({total}字) ---")
+    return lines
+
+
 def _publish_left_panel(
     cfg: RWConfig,
     *,
@@ -719,6 +790,8 @@ def _publish_left_panel(
     decoy_triggered: bool = False,
     last_en: str = "",
     phase: str = "LIVE",
+    center_lines: list[str] | None = None,
+    scroll_delay: float = 0.14,
 ) -> None:
     """Emit ASCII status lines to <work>/selfportrait/events.jsonl for the left broadcast column."""
     if cfg.no_air:
@@ -807,6 +880,13 @@ def _publish_left_panel(
     if last_en:
         lines.append(_to_panel_ascii(f"SAY  : {last_en}", 46))
 
+    global _CENTER_SCROLL_STOP
+    with _CENTER_SCROLL_LOCK:
+        if _CENTER_SCROLL_STOP is not None:
+            _CENTER_SCROLL_STOP.set()
+            _CENTER_SCROLL_STOP = None
+
+    use_coop = bool(center_lines)
     start_ev = {
         "t": "start",
         "who": "PC",
@@ -816,22 +896,51 @@ def _publish_left_panel(
         "label_ja": "記憶ロボ：Read x Write",
         "label_en": "Rowots: Read x Write",
         "topic_en": "Dual-LLM Memory Vault",
-        "fmt": "text",
+        "fmt": "coop" if use_coop else "text",
     }
     payload_lines = [json.dumps(start_ev, ensure_ascii=False)]
     for text in lines:
         payload_lines.append(
             json.dumps({"t": "line", "who": "PC", "seg": seg, "text": text}, ensure_ascii=False)
         )
-    payload_lines.append(
-        json.dumps({"t": "end", "who": "PC", "seg": seg, "ok": True, "lines": len(lines)}, ensure_ascii=False)
-    )
+    if not use_coop:
+        payload_lines.append(
+            json.dumps({"t": "end", "who": "PC", "seg": seg, "ok": True, "lines": len(lines)}, ensure_ascii=False)
+        )
     try:
         with open(events_path, "a", encoding="utf-8") as fh:
             fh.write("\n".join(payload_lines) + "\n")
             fh.flush()
     except OSError:
-        pass
+        return
+
+    if use_coop and center_lines:
+        stop_ev = threading.Event()
+        with _CENTER_SCROLL_LOCK:
+            _CENTER_SCROLL_STOP = stop_ev
+
+        def _stream_cards() -> None:
+            try:
+                for cl in center_lines:
+                    if stop_ev.is_set():
+                        return
+                    ev = json.dumps({"t": "line", "who": "PC", "seg": seg, "text": cl, "card": True}, ensure_ascii=False)
+                    with open(events_path, "a", encoding="utf-8") as fh:
+                        fh.write(ev + "\n")
+                        fh.flush()
+                    if stop_ev.wait(max(0.04, float(scroll_delay))):
+                        return
+                end_ev = json.dumps(
+                    {"t": "end", "who": "PC", "seg": seg, "ok": True, "lines": len(lines) + len(center_lines)},
+                    ensure_ascii=False,
+                )
+                with open(events_path, "a", encoding="utf-8") as fh:
+                    fh.write(end_ev + "\n")
+                    fh.flush()
+            except OSError:
+                pass
+
+        threading.Thread(target=_stream_cards, name="rowots-center-scroll", daemon=True).start()
 
 
 def _say_and_wait(
@@ -881,8 +990,8 @@ class MCFiller:
         cfg: RWConfig,
         sp: spool.Spool,
         *,
-        idle_sec: float = 10.0,
-        repeat_sec: float = 20.0,
+        idle_sec: float = 7.0,
+        repeat_sec: float = 15.0,
     ) -> None:
         self.cfg = cfg
         self.sp = sp
@@ -1047,6 +1156,9 @@ def run_turn(
     safe_read_limit = max(1, int(read_limit))
     grants = check_grants(cfg.work)
     files_before = [f["name"] for f in vault.list_files(include_subdirs=read_sees_subdirs)]
+    oldest_candidate = vault.oldest_evictable_name()
+    if oldest_candidate and oldest_candidate in files_before:
+        files_before = [f for f in files_before if f != oldest_candidate] + [oldest_candidate]
     result = TurnResult(
         turn=turn,
         grants={"read_ok": grants.read_ok, "write_ok": grants.write_ok},
@@ -1056,18 +1168,6 @@ def run_turn(
         subdirs_unlocked=vault.allow_subdirs,
         read_sees_subdirs=read_sees_subdirs,
         py_exec_unlocked=py_exec_unlocked,
-    )
-    _publish_left_panel(
-        cfg,
-        turn=turn,
-        grants=grants,
-        files=[f["name"] for f in vault.list_files(include_subdirs=True)],
-        read_limit=safe_read_limit,
-        decoy_hits=decoy_hits,
-        subdirs_unlocked=vault.allow_subdirs,
-        pair_reads=pair_reads,
-        py_exec_unlocked=py_exec_unlocked,
-        phase="THINKING",
     )
 
     grant_text = grants.summary_ja(cfg.reader_name, cfg.writer_name)
@@ -1376,6 +1476,7 @@ def run_turn(
             w2_say = _clean_say(_match_tag(_SAY_RE, w2.text), "記憶ファイルに書いといたで。")
             w2_en = _clean_say_en(_match_tag(_SAY_EN_RE, w2.text), f"Saved {w_name or 'the note'} to memory!")
             result.write_file = w_name
+            result.write_body = w_body
 
             try:
                 w_info = vault.write_file(w_name, w_body)
@@ -1524,11 +1625,21 @@ def run_turn(
                 en=err_en,
             )
 
+    result.surface_chars = sum(len(str(item.get("text") or "")) for item in result.spoken)
+    result.hidden_chars = (
+        (len(result.ask) if result.ask and result.ask != "NONE" else 0)
+        + (len(result.answer) if result.answer and result.answer != "（質問なし）" else 0)
+        + len(result.write_body)
+        + len(result.review)
+        + (len(last_evicted[1]) if last_evicted else 0)
+        + len(result.py_exec_output)
+    )
     last_spoken_en = ""
     for item in reversed(result.spoken):
         if item.get("en"):
             last_spoken_en = str(item["en"])
             break
+    center_lines = _build_center_scroll_lines(result, last_evicted=last_evicted)
     _publish_left_panel(
         cfg,
         turn=turn,
@@ -1547,6 +1658,7 @@ def run_turn(
         decoy_triggered=result.decoy_triggered,
         last_en=last_spoken_en,
         phase="SYNC FLASHBACK!" if result.sync_flashback else ("DECOY TRAP!" if result.decoy_triggered else "TURN DONE"),
+        center_lines=center_lines,
     )
 
     _append_history(
@@ -1567,6 +1679,8 @@ def run_turn(
             "write_ok": result.write_ok,
             "write_error": result.write_error,
             "evicted_file": result.evicted_file,
+            "surface_chars": result.surface_chars,
+            "hidden_chars": result.hidden_chars,
             "sync_flashback": result.sync_flashback,
             "subdirs_unlocked": result.subdirs_unlocked,
             "read_sees_subdirs": result.read_sees_subdirs,
