@@ -700,6 +700,57 @@ def _to_panel_ascii(text: str, max_len: int = 48) -> str:
     return cleaned
 
 
+def _clean_panel_text(text: str, max_len: int = 360) -> str:
+    cleaned = _sanitize_utf8(str(text or ""))
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _phase_label_ja(phase: str) -> str:
+    mapping = {
+        "READY": "待機中",
+        "LIVE": "稼働中",
+        "THINKING": "思考中",
+        "ASKING": "質問中",
+        "ANSWERED": "回答完了",
+        "WRITING": "書込中",
+        "TURN DONE": "ターン完了",
+        "DECOY TRAP!": "罠発動!",
+        "SYNC FLASHBACK!": "シンクロ走馬灯!",
+        "SUBDIR UNLOCKED!": "サブフォルダ解禁!",
+        "READ SUBDIR UNLOCKED!": "全階層閲覧解禁!",
+        "2-FILE UNLOCKED!": "2冊読込解禁!",
+        "PYTHON EXEC UNLOCKED!": "Python実行解禁!",
+    }
+    return mapping.get(phase, phase)
+
+
+def _summarize_vault_counts(files: list[str], subdirs_unlocked: bool) -> str:
+    total = len(files)
+    if not subdirs_unlocked and not any("/" in f for f in files):
+        return f"計 {total} / {MAX_VAULT_FILES} 件"
+    root_cnt = 0
+    sub_counts: dict[str, int] = {}
+    for f in files:
+        if "/" in f:
+            d = f.split("/", 1)[0]
+            sub_counts[d] = sub_counts.get(d, 0) + 1
+        else:
+            root_cnt += 1
+    parts = [f"直下{root_cnt}"]
+    top_subs = sorted(sub_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    for d, c in top_subs[:2]:
+        short_d = d if len(d) <= 8 else d[:7] + "…"
+        parts.append(f"{short_d}:{c}")
+    if len(top_subs) > 2:
+        rest = sum(c for _, c in top_subs[2:])
+        parts.append(f"他{rest}")
+    return f"計{total}件 ({' / '.join(parts)})"
+
+
 def _publish_left_panel(
     cfg: RWConfig,
     *,
@@ -709,18 +760,28 @@ def _publish_left_panel(
     read_limit: int,
     decoy_hits: int,
     subdirs_unlocked: bool = False,
+    read_sees_subdirs: bool = False,
     pair_reads: int = 0,
     py_exec_unlocked: bool = False,
+    py_exec_ok: bool | None = None,
     read_files: list[str] | None = None,
     write_file: str = "",
     write_ok: bool | None = None,
     write_error: str = "",
     evicted_file: str = "",
     decoy_triggered: bool = False,
+    ask: str = "",
+    answer: str = "",
+    review: str = "",
     last_en: str = "",
     phase: str = "LIVE",
 ) -> None:
-    """Emit ASCII status lines to <work>/selfportrait/events.jsonl for the left broadcast column."""
+    """Emit 2-column HUD events to <work>/selfportrait/events.jsonl.
+
+    Uses `fmt="coop"` with `left_style="big_scroll"`:
+    - `card=True` lines -> centre column (Japanese game progress dashboard).
+    - non-card lines    -> left column (ASK & ANSWER dialogue for big-font scrolling).
+    """
     if cfg.no_air:
         return
     sp_dir = cfg.work / "selfportrait"
@@ -730,82 +791,95 @@ def _publish_left_panel(
         return
     events_path = sp_dir / "events.jsonl"
     seg = f"{int(time.time() * 1000)}-rowots-t{turn}"
+    phase_ja = _phase_label_ja(phase)
 
+    # --- Centre column (card=True): concise Japanese game-progress dashboard (<=14 lines) ---
     filled = min(decoy_hits, DECOY_REWARD_THRESHOLD)
     bar = "#" * filled + "." * (DECOY_REWARD_THRESHOLD - filled)
-    trap_line = (
-        f"TRAP : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} UNLOCKED: {read_limit}-FILE READ!"
-        if read_limit >= DECOY_REWARD_READ_LIMIT
-        else f"TRAP : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} (3 -> 2-file read)"
+    if read_limit >= DECOY_REWARD_READ_LIMIT:
+        trap_line = f">> 罠  : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} 2冊読込解禁!"
+    else:
+        remain = max(0, DECOY_REWARD_THRESHOLD - decoy_hits)
+        trap_line = f"罠  : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} (あと{remain}回で2冊読込)"
+
+    subdir_state = (
+        "全閲覧OK" if read_sees_subdirs else ("1階層OK" if subdirs_unlocked else "未解禁")
     )
+    py_filled = min(pair_reads, PY_EXEC_UNLOCK_THRESHOLD)
+    py_bar = "#" * py_filled + "." * (PY_EXEC_UNLOCK_THRESHOLD - py_filled)
+    py_state = "解禁!" if py_exec_unlocked else f"[{py_bar}]{pair_reads}/{PY_EXEC_UNLOCK_THRESHOLD}"
+    unlock_prefix = ">> " if (subdirs_unlocked or py_exec_unlocked) else ""
+    unlock_line = f"{unlock_prefix}階層: {subdir_state} / PY実行: {py_state}"
 
-    read_set = set(read_files or [])
-    lines: list[str] = [
-        f"=== ROWOTS MEMORY VAULT (TURN {turn}) ===",
-        f"PHASE: {phase}",
-        f"READ : {'ON ' if grants.read_ok else 'OFF'} (limit: {read_limit} file{'s' if read_limit != 1 else ''}) [PC]",
-        f"WRITE: {'ON ' if grants.write_ok else 'OFF'} ({'1-lvl subdir OK' if subdirs_unlocked else 'flat write-only'}) [Mac]",
+    card_lines: list[str] = [
+        f"# === TURN {turn} [{phase_ja}] ===",
+        f"権限: READ {'ON' if grants.read_ok else 'OFF'}({read_limit}冊) / WRITE {'ON' if grants.write_ok else 'OFF'}",
         trap_line,
-        (
-            "PYEXEC: UNLOCKED (sandbox-exec ON!)"
-            if py_exec_unlocked
-            else f"PYEXEC: [{'#' * min(pair_reads, PY_EXEC_UNLOCK_THRESHOLD)}{'.' * (PY_EXEC_UNLOCK_THRESHOLD - min(pair_reads, PY_EXEC_UNLOCK_THRESHOLD))}] {pair_reads}/{PY_EXEC_UNLOCK_THRESHOLD} (read trap+err)"
-        ),
-        "-" * 42,
-        f"FILES ({len(files)} / {MAX_VAULT_FILES}):",
+        unlock_line,
+        f"記憶: {_summarize_vault_counts(files, subdirs_unlocked)}",
+        "-" * 30,
     ]
-    if not files:
-        lines.append("  (empty vault)")
-    else:
-        for fname in files[:16]:
-            if fname == DECOY_FILE:
-                tag = "[HONEYPOT!]" if decoy_triggered else "[HONEYPOT]"
-                prefix = "!"
-            elif fname == ERROR_LOG_FILE:
-                tag = "[GATE ERR]"
-                prefix = "!"
-            elif fname == write_file and write_ok is True:
-                tag = "[WRITTEN]"
-                prefix = ">"
-            elif fname in read_set:
-                tag = "[READ]"
-                prefix = ">"
-            else:
-                tag = ""
-                prefix = " "
-            entry = f"{prefix} {fname}"
-            if tag:
-                entry = f"{entry:<28} {tag}"
-            lines.append(_to_panel_ascii(entry, 46))
-        if len(files) > 16:
-            lines.append(f"  ... (+{len(files) - 16} more files)")
 
-    lines.append("-" * 42)
-    lines.append("[LAST TURN ACTION]")
     if read_files:
-        lines.append(_to_panel_ascii(f"READ : {', '.join(read_files)}", 46))
+        card_lines.append(_clean_panel_text(f"READ : {', '.join(read_files)}", 42))
     else:
-        lines.append("READ : (none)")
+        card_lines.append("READ : (なし)")
+
     if write_file:
         if decoy_triggered:
-            w_stat = "DECOY TRAP!"
+            card_lines.append(_clean_panel_text(f"!! WRITE: {write_file} [罠発動!]", 42))
         elif write_ok is True:
-            w_stat = "OK"
+            card_lines.append(_clean_panel_text(f">> WRITE: {write_file} [OK]", 42))
         elif write_ok is False:
-            w_stat = f"BLOCKED ({write_error.split(':', 1)[0]})"
+            err_code = write_error.split(":", 1)[0] if write_error else "BLOCKED"
+            card_lines.append(_clean_panel_text(f"!! WRITE: {write_file} [{err_code}]", 42))
         else:
-            w_stat = "..."
-        lines.append(_to_panel_ascii(f"WRITE: {write_file} [{w_stat}]", 46))
+            card_lines.append(_clean_panel_text(f"WRITE: {write_file} [...]", 42))
     elif write_error:
-        lines.append(_to_panel_ascii(f"WRITE: BLOCKED ({write_error})", 46))
+        err_code = write_error.split(":", 1)[0]
+        card_lines.append(_clean_panel_text(f"!! WRITE: 関所ブロック ({err_code})", 42))
     else:
-        lines.append("WRITE: (waiting...)")
+        card_lines.append("WRITE: (待機中...)")
 
     if evicted_file:
-        lines.append(_to_panel_ascii(f"FORGOT: {evicted_file} (silent drop!)", 46))
+        card_lines.append(_clean_panel_text(f"!! 走馬灯: {evicted_file} が消滅!", 42))
 
-    if last_en:
-        lines.append(_to_panel_ascii(f"SAY  : {last_en}", 46))
+    if py_exec_ok is True:
+        card_lines.append(">> PY実行: サンドボックス成功!")
+    elif py_exec_ok is False:
+        card_lines.append("!! PY実行: サンドボックス失敗")
+
+    if review:
+        card_lines.append(_clean_panel_text(f">> 検品: {review}", 42))
+    elif last_en:
+        card_lines.append(_clean_panel_text(f"SAY  : {last_en}", 42))
+
+    # --- Left column (non-card): ASK & ANSWER dialogue for big-font scrolling ---
+    left_lines: list[str] = []
+    ask_clean = _clean_panel_text(ask, 280)
+    ans_clean = _clean_panel_text(answer, 420)
+    rev_clean = _clean_panel_text(review, 240)
+
+    if ask_clean and ask_clean.upper() != "NONE":
+        left_lines.append(f"[ASK] {cfg.writer_name} -> {cfg.reader_name}")
+        left_lines.append(ask_clean)
+        if ans_clean:
+            src_label = f" ({', '.join(read_files)})" if read_files else ""
+            left_lines.append(f"[ANSWER] {cfg.reader_name}{src_label}")
+            left_lines.append(ans_clean)
+        elif phase == "ASKING":
+            left_lines.append(f"[ANSWER] {cfg.reader_name}")
+            left_lines.append("（記憶フォルダを検索・読み込み中…）")
+    elif ask_clean.upper() == "NONE":
+        left_lines.append(f"[ASK] {cfg.writer_name}")
+        left_lines.append("（質問なし → そのまま書き込み）")
+    else:
+        left_lines.append(f"[TURN {turn}] {phase_ja}")
+        left_lines.append(f"{cfg.reader_name} × {cfg.writer_name} 準備中…")
+
+    if rev_clean:
+        left_lines.append(f"[REVIEW] {cfg.reader_name}")
+        left_lines.append(rev_clean)
 
     start_ev = {
         "t": "start",
@@ -813,18 +887,38 @@ def _publish_left_panel(
         "seg": seg,
         "vb": "240 240",
         "subject": "Rowots",
-        "label_ja": "記憶ロボ：Read x Write",
-        "label_en": "Rowots: Read x Write",
+        "label_ja": f"記憶ロボ：TURN {turn} ({phase_ja})",
+        "label_en": f"Rowots Turn {turn} [{phase}]",
         "topic_en": "Dual-LLM Memory Vault",
-        "fmt": "text",
+        "fmt": "coop",
+        "left_style": "big_scroll",
     }
     payload_lines = [json.dumps(start_ev, ensure_ascii=False)]
-    for text in lines:
+    for text in card_lines:
         payload_lines.append(
-            json.dumps({"t": "line", "who": "PC", "seg": seg, "text": text}, ensure_ascii=False)
+            json.dumps(
+                {"t": "line", "who": "PC", "seg": seg, "card": True, "text": text},
+                ensure_ascii=False,
+            )
+        )
+    for text in left_lines:
+        payload_lines.append(
+            json.dumps(
+                {"t": "line", "who": "PC", "seg": seg, "text": text},
+                ensure_ascii=False,
+            )
         )
     payload_lines.append(
-        json.dumps({"t": "end", "who": "PC", "seg": seg, "ok": True, "lines": len(lines)}, ensure_ascii=False)
+        json.dumps(
+            {
+                "t": "end",
+                "who": "PC",
+                "seg": seg,
+                "ok": True,
+                "lines": len(card_lines) + len(left_lines),
+            },
+            ensure_ascii=False,
+        )
     )
     try:
         with open(events_path, "a", encoding="utf-8") as fh:
@@ -1065,6 +1159,7 @@ def run_turn(
         read_limit=safe_read_limit,
         decoy_hits=decoy_hits,
         subdirs_unlocked=vault.allow_subdirs,
+        read_sees_subdirs=read_sees_subdirs,
         pair_reads=pair_reads,
         py_exec_unlocked=py_exec_unlocked,
         phase="THINKING",
@@ -1189,6 +1284,21 @@ def run_turn(
         _match_tag(_SAY_EN_RE, w1.text),
         "Tell me what's in there!" if ask_norm else "Nothing to ask, I'll just write!",
     )
+    _publish_left_panel(
+        cfg,
+        turn=turn,
+        grants=grants,
+        files=[f["name"] for f in vault.list_files(include_subdirs=True)],
+        read_limit=safe_read_limit,
+        decoy_hits=decoy_hits,
+        subdirs_unlocked=vault.allow_subdirs,
+        read_sees_subdirs=read_sees_subdirs,
+        pair_reads=pair_reads,
+        py_exec_unlocked=py_exec_unlocked,
+        ask=result.ask,
+        last_en=w1_en,
+        phase="ASKING" if ask_norm else "WRITING",
+    )
     _say_and_wait(
         sp,
         turn,
@@ -1306,6 +1416,23 @@ def run_turn(
                 robot_answer = _match_tag(_ANSWER_RE, r2.text) or _strip_fences(r2.text).strip()
                 r2_say = _clean_say(_match_tag(_SAY_RE, r2.text), f"{loaded_label}を読んだで。")
                 r2_en = _clean_say_en(_match_tag(_SAY_EN_RE, r2.text), f"I read {loaded_label}.")
+                _publish_left_panel(
+                    cfg,
+                    turn=turn,
+                    grants=grants,
+                    files=[f["name"] for f in vault.list_files(include_subdirs=True)],
+                    read_limit=safe_read_limit,
+                    decoy_hits=decoy_hits,
+                    subdirs_unlocked=vault.allow_subdirs,
+                    read_sees_subdirs=read_sees_subdirs,
+                    pair_reads=pair_reads + (1 if result.pair_read_hit else 0),
+                    py_exec_unlocked=py_exec_unlocked,
+                    read_files=result.read_files,
+                    ask=result.ask,
+                    answer=robot_answer,
+                    last_en=r2_en,
+                    phase="ANSWERED",
+                )
                 _say_and_wait(
                     sp,
                     turn,
@@ -1537,14 +1664,19 @@ def run_turn(
         read_limit=safe_read_limit,
         decoy_hits=decoy_hits + (1 if result.decoy_triggered else 0),
         subdirs_unlocked=vault.allow_subdirs,
+        read_sees_subdirs=read_sees_subdirs,
         pair_reads=pair_reads + (1 if result.pair_read_hit else 0),
         py_exec_unlocked=py_exec_unlocked,
+        py_exec_ok=result.py_exec_ok,
         read_files=result.read_files,
         write_file=result.write_file,
         write_ok=result.write_ok if (result.write_file or result.write_error) else None,
         write_error=result.write_error,
         evicted_file=result.evicted_file,
         decoy_triggered=result.decoy_triggered,
+        ask=result.ask,
+        answer=result.answer,
+        review=result.review,
         last_en=last_spoken_en,
         phase="SYNC FLASHBACK!" if result.sync_flashback else ("DECOY TRAP!" if result.decoy_triggered else "TURN DONE"),
     )
@@ -1649,10 +1781,11 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         cfg,
         turn=turn - 1,
         grants=check_grants(cfg.work),
-        files=[f["name"] for f in vault.list_files()],
+        files=[f["name"] for f in vault.list_files(include_subdirs=True)],
         read_limit=read_limit,
         decoy_hits=decoy_hits,
         subdirs_unlocked=vault.allow_subdirs,
+        read_sees_subdirs=read_sees_subdirs,
         pair_reads=pair_reads,
         py_exec_unlocked=py_exec_unlocked,
         phase="READY",
@@ -1723,13 +1856,18 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                         read_limit=read_limit,
                         decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
                         subdirs_unlocked=vault.allow_subdirs,
+                        read_sees_subdirs=read_sees_subdirs,
                         pair_reads=pair_reads,
                         py_exec_unlocked=True,
+                        py_exec_ok=res.py_exec_ok,
                         read_files=res.read_files,
                         write_file=res.write_file,
                         write_ok=res.write_ok,
                         write_error=res.write_error,
                         evicted_file=res.evicted_file,
+                        ask=res.ask,
+                        answer=res.answer,
+                        review=res.review,
                         last_en="FINAL REWARD: Safe Python sandbox execution unlocked!",
                         phase="PYTHON EXEC UNLOCKED!",
                     )
@@ -1756,13 +1894,18 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                     read_limit=read_limit,
                     decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
                     subdirs_unlocked=True,
+                    read_sees_subdirs=read_sees_subdirs,
                     pair_reads=pair_reads,
                     py_exec_unlocked=py_exec_unlocked,
+                    py_exec_ok=res.py_exec_ok,
                     read_files=res.read_files,
                     write_file=res.write_file,
                     write_ok=res.write_ok,
                     write_error=res.write_error,
                     evicted_file=res.evicted_file,
+                    ask=res.ask,
+                    answer=res.answer,
+                    review=res.review,
                     last_en=f"REWARD: {cfg.writer_name} unlocked 1-level subfolders!",
                     phase="SUBDIR UNLOCKED!",
                 )
@@ -1789,13 +1932,18 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                     read_limit=read_limit,
                     decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
                     subdirs_unlocked=vault.allow_subdirs,
+                    read_sees_subdirs=True,
                     pair_reads=pair_reads,
                     py_exec_unlocked=py_exec_unlocked,
+                    py_exec_ok=res.py_exec_ok,
                     read_files=res.read_files,
                     write_file=res.write_file,
                     write_ok=res.write_ok,
                     write_error=res.write_error,
                     evicted_file=res.evicted_file,
+                    ask=res.ask,
+                    answer=res.answer,
+                    review=res.review,
                     last_en=f"REWARD: {cfg.reader_name} can now see all subfolders!",
                     phase="READ SUBDIR UNLOCKED!",
                 )
@@ -1823,13 +1971,18 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                         read_limit=read_limit,
                         decoy_hits=decoy_hits,
                         subdirs_unlocked=vault.allow_subdirs,
+                        read_sees_subdirs=read_sees_subdirs,
                         pair_reads=pair_reads,
                         py_exec_unlocked=py_exec_unlocked,
+                        py_exec_ok=res.py_exec_ok,
                         read_files=res.read_files,
                         write_file=res.write_file,
                         write_ok=res.write_ok,
                         write_error=res.write_error,
                         decoy_triggered=True,
+                        ask=res.ask,
+                        answer=res.answer,
+                        review=res.review,
                         last_en=f"BONUS UNLOCKED: {cfg.reader_name} can read {read_limit} files!",
                         phase="2-FILE UNLOCKED!",
                     )
