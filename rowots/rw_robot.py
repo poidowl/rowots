@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import threading
 import time
@@ -38,9 +39,9 @@ from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from rowots import brain, sandbox, spool
+    from rowots import brain, gist_sync, sandbox, spool
 else:
-    from . import brain, sandbox, spool
+    from . import brain, gist_sync, sandbox, spool
 
 DEFAULT_TOPIC = "二台の記憶を預けて思い出せるロボットのノートを育てる"
 MC_SPEAKER = "司会"
@@ -252,6 +253,23 @@ class MemoryVault:
                     entries.append({"name": rel, "bytes": st.st_size})
         entries.sort(key=lambda item: item["name"])
         return entries
+
+    def oldest_evictable_name(self) -> str:
+        """Return the oldest non-reserved root filename (next flashback eviction candidate), or ''."""
+        candidates: list[tuple[int, str]] = []
+        for item in self.list_files(include_subdirs=False):
+            fname = item["name"]
+            if fname in HOST_RESERVED_FILES:
+                continue
+            try:
+                st = (self.root / fname).lstat()
+                candidates.append((st.st_mtime_ns, fname))
+            except OSError:
+                continue
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda t: (t[0], t[1]))
+        return candidates[0][1]
 
     def read_file(self, name: str, *, max_chars: int = MAX_READ_PREVIEW_CHARS) -> str:
         """Read a single vault file with strict bounds and symlink protection."""
@@ -474,11 +492,54 @@ def check_grants(work_dir: Path) -> Grants:
     )
 
 
+def archive_run_state(work_dir: Path, vault: MemoryVault) -> Path | None:
+    """Snapshot `robot_memory/`, `duo/rw_history.jsonl`, and `manzai_ack.jsonl` into `<work>/archives/run_<ts>/`."""
+    hist_path = work_dir / "duo" / "rw_history.jsonl"
+    has_files = bool(vault.list_files(include_subdirs=True))
+    has_hist = hist_path.exists() and hist_path.stat().st_size > 0
+    if not has_files and not has_hist:
+        return None
+
+    ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    arch_root = work_dir / "archives"
+    arch_root.mkdir(parents=True, exist_ok=True)
+    arch_dir = arch_root / f"run_{ts}"
+    idx = 2
+    while arch_dir.exists():
+        arch_dir = arch_root / f"run_{ts}_{idx}"
+        idx += 1
+    arch_dir.mkdir(parents=True, exist_ok=True)
+
+    if vault.root.is_dir():
+        try:
+            shutil.copytree(vault.root, arch_dir / "robot_memory", dirs_exist_ok=True)
+        except OSError:
+            pass
+
+    if hist_path.exists():
+        try:
+            (arch_dir / "duo").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(hist_path, arch_dir / "duo" / "rw_history.jsonl")
+            hist_path.unlink()
+        except OSError:
+            pass
+
+    ack_path = work_dir / "manzai_ack.jsonl"
+    if ack_path.exists():
+        try:
+            shutil.copy2(ack_path, arch_dir / "manzai_ack.jsonl")
+        except OSError:
+            pass
+
+    return arch_dir
+
+
 def consume_reset_trigger(work_dir: Path, vault: MemoryVault) -> int | None:
-    """If `<work>/reset_memory.trigger` exists, wipe vault and remove trigger."""
+    """If `<work>/reset_memory.trigger` exists, archive state, wipe vault, and remove trigger."""
     trig = work_dir / "reset_memory.trigger"
     if not trig.exists():
         return None
+    archive_run_state(work_dir, vault)
     removed = vault.reset()
     try:
         trig.unlink()
@@ -505,6 +566,7 @@ class RWConfig:
     reset_memory: bool = False
     decoy: bool = False
     evict_oldest: bool = True
+    temperature: float = 0.85
     pause_sec: float = 1.0
 
 
@@ -532,6 +594,9 @@ class TurnResult:
     py_exec_unlocked: bool = False
     py_exec_ok: bool | None = None
     py_exec_output: str = ""
+    write_body: str = ""
+    surface_chars: int = 0
+    hidden_chars: int = 0
     decoy_triggered: bool = False
     review: str = ""
     error: str = ""
@@ -614,6 +679,18 @@ def _has_read_sees_subdirs(work_dir: Path) -> bool:
     except OSError:
         return False
     return False
+
+
+def _read_live_temperature(work_dir: Path, default: float = 0.85) -> float:
+    """Read optional live temperature override from <work>/temperature.txt, clamped to [0.0, 1.5]."""
+    p = work_dir / "temperature.txt"
+    val = default
+    if p.exists():
+        try:
+            val = float(p.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0])
+        except (OSError, ValueError, IndexError):
+            val = default
+    return round(max(0.0, min(1.5, float(val))), 2)
 
 
 def _count_past_turns(work_dir: Path) -> int:
@@ -751,6 +828,53 @@ def _summarize_vault_counts(files: list[str], subdirs_unlocked: bool) -> str:
     return f"計{total}件 ({' / '.join(parts)})"
 
 
+def _wrap_center_text(prefix: str, text: str, width: int = 26, max_lines: int = 8) -> list[str]:
+    clean = _sanitize_utf8(text or "").replace("\r", "\n")
+    out: list[str] = []
+    first = True
+    for raw_line in clean.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        cur = f"{prefix}{s}" if first else s
+        first = False
+        while cur:
+            out.append(cur[:width])
+            cur = cur[width:]
+            if len(out) >= max_lines:
+                return out
+    return out
+
+
+def _build_center_scroll_lines(
+    result: TurnResult,
+    *,
+    last_evicted: tuple[str, str] | None = None,
+) -> list[str]:
+    total = result.surface_chars + result.hidden_chars
+    lines: list[str] = [
+        f"=== TURN {result.turn} 表＋裏 情報開示 ===",
+        f"合計 {total}字 (表:{result.surface_chars}字 / 裏:{result.hidden_chars}字)",
+        "------------------------",
+    ]
+    if result.ask and result.ask != "NONE":
+        lines.extend(_wrap_center_text("[ASK] ", result.ask, width=26, max_lines=4))
+    if result.answer and result.answer != "（質問なし）":
+        lines.extend(_wrap_center_text("[ANS] ", result.answer, width=26, max_lines=10))
+    if last_evicted and last_evicted[0]:
+        lines.append(f"[走馬灯] {last_evicted[0]}")
+        lines.extend(_wrap_center_text("  ", last_evicted[1], width=26, max_lines=6))
+    if result.write_file and result.write_body:
+        lines.append(f"[WRITE] {result.write_file}")
+        lines.extend(_wrap_center_text("  ", result.write_body, width=26, max_lines=16))
+    if result.py_exec_output:
+        lines.extend(_wrap_center_text("[PY] ", result.py_exec_output, width=26, max_lines=4))
+    if result.review:
+        lines.extend(_wrap_center_text("[REV] ", result.review, width=26, max_lines=4))
+    lines.append(f"--- END TURN {result.turn} ({total}字) ---")
+    return lines
+
+
 def _publish_left_panel(
     cfg: RWConfig,
     *,
@@ -775,6 +899,8 @@ def _publish_left_panel(
     review: str = "",
     last_en: str = "",
     phase: str = "LIVE",
+    center_lines: list[str] | None = None,
+    scroll_delay: float = 0.14,
 ) -> None:
     """Emit 2-column HUD events to <work>/selfportrait/events.jsonl.
 
@@ -811,8 +937,9 @@ def _publish_left_panel(
     unlock_prefix = ">> " if (subdirs_unlocked or py_exec_unlocked) else ""
     unlock_line = f"{unlock_prefix}階層: {subdir_state} / PY実行: {py_state}"
 
+    live_t = _read_live_temperature(cfg.work, cfg.temperature)
     card_lines: list[str] = [
-        f"# === TURN {turn} [{phase_ja}] ===",
+        f"# === TURN {turn} [{phase_ja}] T={live_t:.2f} ===",
         f"権限: READ {'ON' if grants.read_ok else 'OFF'}({read_limit}冊) / WRITE {'ON' if grants.write_ok else 'OFF'}",
         trap_line,
         unlock_line,
@@ -925,7 +1052,7 @@ def _publish_left_panel(
             fh.write("\n".join(payload_lines) + "\n")
             fh.flush()
     except OSError:
-        pass
+        return
 
 
 def _say_and_wait(
@@ -975,8 +1102,8 @@ class MCFiller:
         cfg: RWConfig,
         sp: spool.Spool,
         *,
-        idle_sec: float = 10.0,
-        repeat_sec: float = 20.0,
+        idle_sec: float = 7.0,
+        repeat_sec: float = 15.0,
     ) -> None:
         self.cfg = cfg
         self.sp = sp
@@ -1139,8 +1266,31 @@ def run_turn(
 ) -> TurnResult:
     """Execute one full Read-robot x Write-partner turn."""
     safe_read_limit = max(1, int(read_limit))
+    live_temp = _read_live_temperature(cfg.work, cfg.temperature)
+    pick_temp = max(0.2, round(live_temp - 0.35, 2))
+    answer_temp = max(0.1, round(live_temp - 0.1, 2))
     grants = check_grants(cfg.work)
-    files_before = [f["name"] for f in vault.list_files(include_subdirs=read_sees_subdirs)]
+    all_real_files = [f["name"] for f in vault.list_files(include_subdirs=True)]
+    oldest_candidate = vault.oldest_evictable_name()
+    if oldest_candidate and oldest_candidate in all_real_files:
+        all_real_files = [f for f in all_real_files if f != oldest_candidate] + [oldest_candidate]
+
+    # Map display names shown to Reader -> real vault paths.
+    # Before subdir visibility unlocks, subdir paths are flattened (folder name hidden).
+    display_to_real: dict[str, str] = {}
+    files_before: list[str] = []
+    for real_path in all_real_files:
+        if read_sees_subdirs or "/" not in real_path:
+            disp = real_path
+        else:
+            base = real_path.split("/", 1)[1]
+            disp = base
+            suffix_n = 2
+            while disp in display_to_real:
+                disp = f"{base}#{suffix_n}"
+                suffix_n += 1
+        display_to_real[disp] = real_path
+        files_before.append(disp)
     result = TurnResult(
         turn=turn,
         grants={"read_ok": grants.read_ok, "write_ok": grants.write_ok},
@@ -1188,7 +1338,7 @@ def run_turn(
                 "SAY_EN: <short English subtitle>"
             ),
             max_tokens=220,
-            temperature=0.5,
+            temperature=live_temp,
         )
     except brain.BrainError as exc:
         result.error = f"reader_prompt_failed:{exc.kind}"
@@ -1255,7 +1405,7 @@ def run_turn(
                 "SAY_EN: <short English subtitle>"
             ),
             max_tokens=240,
-            temperature=0.5,
+            temperature=live_temp,
         )
     except brain.BrainError as exc:
         result.error = f"writer_ask_failed:{exc.kind}"
@@ -1371,7 +1521,7 @@ def run_turn(
                         f"{pick_instruction}"
                     ),
                     max_tokens=120,
-                    temperature=0.2,
+                    temperature=pick_temp,
                 )
                 picked_names = _parse_read_files(pick.text, files_before, effective_limit)
                 if picked_names:
@@ -1382,18 +1532,21 @@ def run_turn(
             per_file_chars = max(500, MAX_READ_PREVIEW_CHARS // max(1, len(target_files)))
             body_sections: list[str] = []
             any_read_ok = False
-            for fname in target_files:
+            real_read_files: list[str] = []
+            for disp_name in target_files:
+                real_name = display_to_real.get(disp_name, disp_name)
+                real_read_files.append(real_name)
                 try:
-                    content = vault.read_file(fname, max_chars=per_file_chars)
+                    content = vault.read_file(real_name, max_chars=per_file_chars)
                     any_read_ok = True
                 except VaultError as exc:
                     content = f"（読み込みエラー: {exc.code}）"
-                body_sections.append(f"ファイル `{fname}` の中身:\n---\n{content}\n---")
+                body_sections.append(f"ファイル `{disp_name}` の中身:\n---\n{content}\n---")
 
-            result.read_files = list(target_files)
-            result.read_file = ", ".join(target_files)
+            result.read_files = list(real_read_files)
+            result.read_file = ", ".join(real_read_files)
             result.read_ok = any_read_ok
-            result.pair_read_hit = PY_EXEC_PAIR_FILES.issubset(set(target_files))
+            result.pair_read_hit = PY_EXEC_PAIR_FILES.issubset(set(real_read_files))
             loaded_label = ", ".join(target_files)
             combined_bodies = "\n\n".join(body_sections)
 
@@ -1411,7 +1564,7 @@ def run_turn(
                         "SAY_EN: <short English subtitle>"
                     ),
                     max_tokens=360,
-                    temperature=0.3,
+                    temperature=answer_temp,
                 )
                 robot_answer = _match_tag(_ANSWER_RE, r2.text) or _strip_fences(r2.text).strip()
                 r2_say = _clean_say(_match_tag(_SAY_RE, r2.text), f"{loaded_label}を読んだで。")
@@ -1496,13 +1649,14 @@ def run_turn(
                     "SAY_EN: <short English subtitle>"
                 ),
                 max_tokens=840,
-                temperature=0.5,
+                temperature=live_temp,
             )
             w_name = _match_tag(_WRITE_FILE_RE, w2.text)
             w_body = _extract_write_body(w2.text)
             w2_say = _clean_say(_match_tag(_SAY_RE, w2.text), "記憶ファイルに書いといたで。")
             w2_en = _clean_say_en(_match_tag(_SAY_EN_RE, w2.text), f"Saved {w_name or 'the note'} to memory!")
             result.write_file = w_name
+            result.write_body = w_body
 
             try:
                 w_info = vault.write_file(w_name, w_body)
@@ -1553,11 +1707,12 @@ def run_turn(
     result.sync_flashback = bool(result.evicted_file and result.evicted_file in result.read_files)
 
     # Step 4: Reader robot reads back the newly written file (or last_error.txt) and gives review/banter.
-    if result.write_ok and grants.read_ok and result.write_file and (
-        "/" not in result.write_file or read_sees_subdirs
-    ):
+    if result.write_ok and grants.read_ok and result.write_file:
         try:
             written_preview = vault.read_file(result.write_file)
+            shown_write_name = (
+                result.write_file if read_sees_subdirs else result.write_file.split("/")[-1]
+            )
             py_exec_section = ""
             if result.py_exec_ok is not None:
                 st_label = "成功" if result.py_exec_ok else "失敗"
@@ -1567,7 +1722,7 @@ def run_turn(
             r3 = reader.chat(
                 _reader_system(cfg.reader_name, cfg.writer_name),
                 (
-                    f"相方（{cfg.writer_name}）が `{result.write_file}` を書き込みました。\n"
+                    f"相方（{cfg.writer_name}）が `{shown_write_name}` を書き込みました。\n"
                     f"あなたが読み込んだ中身:\n---\n{written_preview}\n---{py_exec_section}\n\n"
                     "記憶としてちゃんと役に立つか短く検品して関西弁でコメントしてください。\n"
                     "形式:\n"
@@ -1576,7 +1731,7 @@ def run_turn(
                     "SAY_EN: <short English subtitle>"
                 ),
                 max_tokens=300,
-                temperature=0.4,
+                temperature=answer_temp,
             )
             result.review = _match_tag(_REVIEW_RE, r3.text) or _strip_fences(r3.text).strip()
             r3_say = _clean_say(_match_tag(_SAY_RE, r3.text), f"{result.write_file}を確認したで。")
@@ -1620,7 +1775,7 @@ def run_turn(
                         "SAY_EN: <short English subtitle>"
                     ),
                     max_tokens=260,
-                    temperature=0.5,
+                    temperature=live_temp,
                 )
                 result.review = _match_tag(_REVIEW_RE, r3_err.text) or result.review
                 err_say = _clean_say(
@@ -1651,11 +1806,21 @@ def run_turn(
                 en=err_en,
             )
 
+    result.surface_chars = sum(len(str(item.get("text") or "")) for item in result.spoken)
+    result.hidden_chars = (
+        (len(result.ask) if result.ask and result.ask != "NONE" else 0)
+        + (len(result.answer) if result.answer and result.answer != "（質問なし）" else 0)
+        + len(result.write_body)
+        + len(result.review)
+        + (len(last_evicted[1]) if last_evicted else 0)
+        + len(result.py_exec_output)
+    )
     last_spoken_en = ""
     for item in reversed(result.spoken):
         if item.get("en"):
             last_spoken_en = str(item["en"])
             break
+    center_lines = _build_center_scroll_lines(result, last_evicted=last_evicted)
     _publish_left_panel(
         cfg,
         turn=turn,
@@ -1679,6 +1844,7 @@ def run_turn(
         review=result.review,
         last_en=last_spoken_en,
         phase="SYNC FLASHBACK!" if result.sync_flashback else ("DECOY TRAP!" if result.decoy_triggered else "TURN DONE"),
+        center_lines=center_lines,
     )
 
     _append_history(
@@ -1699,6 +1865,8 @@ def run_turn(
             "write_ok": result.write_ok,
             "write_error": result.write_error,
             "evicted_file": result.evicted_file,
+            "surface_chars": result.surface_chars,
+            "hidden_chars": result.hidden_chars,
             "sync_flashback": result.sync_flashback,
             "subdirs_unlocked": result.subdirs_unlocked,
             "read_sees_subdirs": result.read_sees_subdirs,
@@ -1724,6 +1892,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         allow_subdirs=subdirs_unlocked,
     )
     if cfg.reset_memory:
+        archive_run_state(cfg.work, vault)
         vault.reset()
     if cfg.decoy:
         vault.seed_decoy()
@@ -1768,6 +1937,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     turn = 1 if cfg.reset_memory else (_count_past_turns(cfg.work) + 1)
     executed = 0
     mc_filler = MCFiller(cfg, sp)
+    gist_syncer = None if cfg.no_air else gist_sync.AsyncGistSyncer(cfg.work, min_interval_sec=60.0)
+    last_gist_poll = 0.0
     mc_filler.update_state(
         turn=turn,
         files_count=len(vault.list_files(include_subdirs=True)),
@@ -1793,6 +1964,12 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     mc_filler.start()
     try:
         while cfg.cycles == 0 or executed < cfg.cycles:
+            if not cfg.no_air and (time.monotonic() - last_gist_poll) >= 25.0:
+                last_gist_poll = time.monotonic()
+                cmds = gist_sync.poll_gist_commands(cfg.work)
+                if cmds:
+                    _apply_gist_commands(cfg, turn, vault, sp, cmds)
+
             if (cfg.work / "STOP").exists():
                 time.sleep(max(0.2, cfg.pause_sec))
                 if cfg.cycles > 0:
@@ -1802,19 +1979,26 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
             wiped = consume_reset_trigger(cfg.work, vault)
             if wiped is not None:
                 last_evicted = None
+                decoy_hits = 0
+                read_limit = 1
+                pair_reads = 0
+                py_exec_unlocked = False
+                vault.allow_subdirs = False
+                read_sees_subdirs = False
+                turn = 1
                 if cfg.decoy:
                     vault.seed_decoy()
                 _say_and_wait(
                     sp,
                     turn,
                     MC_SPEAKER,
-                    f"記憶フォルダを{wiped}件すべて没収してゼロからやり直します。",
+                    f"記憶フォルダを{wiped}件すべてアーカイブ退避してゼロからやり直します。",
                     kind="mc",
                     role="mc",
                     topic=cfg.topic,
                     ack_timeout=cfg.ack_timeout,
                     spoken_log=[],
-                    en=f"Wiped all {wiped} files in memory vault. Starting over from zero!",
+                    en=f"Archived all {wiped} files and history. Starting a fresh run from zero!",
                 )
 
             mc_filler.update_state(
@@ -1998,6 +2182,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                         spoken_log=res.spoken,
                         en=f"Honeypot tripped {DECOY_REWARD_THRESHOLD} times! Bonus unlocked: {cfg.reader_name} can now read {read_limit} files at once.",
                     )
+            if gist_syncer is not None:
+                gist_syncer.trigger()
             turn += 1
             if cfg.cycles == 0 or executed < cfg.cycles:
                 if cfg.pause_sec > 0:
@@ -2006,6 +2192,101 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         mc_filler.stop()
 
     return results
+
+
+def _apply_gist_commands(
+    cfg: RWConfig,
+    turn: int,
+    vault: MemoryVault,
+    sp: spool.Spool,
+    cmds: list[dict[str, Any]],
+) -> None:
+    """Execute owner-only cloud intervention commands received from Gist comments."""
+    for item in cmds:
+        cmd = item.get("cmd", "")
+        arg = item.get("arg", "")
+        body = item.get("body", "")
+        if cmd == "/revoke_read":
+            (cfg.work / "revoke_read.off").write_text("gist\n", encoding="utf-8")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.reader_name}の読み込み権限が没収されました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.reader_name}'s read permission has been revoked.",
+            )
+        elif cmd == "/grant_read":
+            (cfg.work / "revoke_read.off").unlink(missing_ok=True)
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.reader_name}の読み込み権限が復活しました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.reader_name}'s read permission is restored.",
+            )
+        elif cmd == "/revoke_write":
+            (cfg.work / "revoke_write.off").write_text("gist\n", encoding="utf-8")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.writer_name}の書き込み権限が没収されました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.writer_name}'s write permission has been revoked.",
+            )
+        elif cmd == "/grant_write":
+            (cfg.work / "revoke_write.off").unlink(missing_ok=True)
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                f"クラウドから神の介入！{cfg.writer_name}の書き込み権限が復活しました。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM intervention! {cfg.writer_name}'s write permission is restored.",
+            )
+        elif cmd == "/reset":
+            (cfg.work / "reset_memory.trigger").write_text("gist\n", encoding="utf-8")
+        elif cmd == "/stop":
+            (cfg.work / "STOP").write_text("gist\n", encoding="utf-8")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                "クラウドから一時停止命令が入りました。待機します。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en="Cloud GM paused the game. Standing by.",
+            )
+        elif cmd == "/resume":
+            (cfg.work / "STOP").unlink(missing_ok=True)
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                "クラウドから再開命令が入りました！ゲームを再開します。",
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en="Cloud GM resumed the game!",
+            )
+        elif cmd == "/say" and (arg or body):
+            msg = _clean_say(arg or body, "クラウドからのメッセージです。")
+            _say_and_wait(
+                sp, turn, MC_SPEAKER,
+                msg,
+                kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                en=f"Cloud GM says: {msg}",
+            )
+        elif cmd == "/drop" and arg and body:
+            try:
+                vault.write_file(arg, body)
+                _say_and_wait(
+                    sp, turn, MC_SPEAKER,
+                    f"クラウドから謎のファイルが記憶フォルダに舞い降りました。",
+                    kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                    en="A mysterious file dropped from the cloud into the memory vault!",
+                )
+            except VaultError:
+                pass
+        elif cmd == "/temp" and arg:
+            try:
+                t_val = round(max(0.0, min(1.5, float(arg))), 2)
+                (cfg.work / "temperature.txt").write_text(f"{t_val:.2f}\n", encoding="utf-8")
+                _say_and_wait(
+                    sp, turn, MC_SPEAKER,
+                    f"クラウドから神の介入！AIの温度が{t_val:.2f}に変更されました。",
+                    kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                    en=f"Cloud GM intervention! LLM temperature is now {t_val:.2f}.",
+                )
+            except (ValueError, OSError):
+                pass
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -2028,6 +2309,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stream", action="store_true", help="Disable SSE streaming for LLM calls")
     p.add_argument("--reset-memory", action="store_true", help="Wipe robot_memory/ before starting")
     p.add_argument("--decoy", action="store_true", help="Plant decoy escape_hatch.txt honeypot in vault")
+    p.add_argument("--temperature", type=float, default=0.85, help="Base LLM sampling temperature (0.0..1.5)")
     return p
 
 
@@ -2049,6 +2331,7 @@ def main(argv: list[str] | None = None) -> int:
         no_stream=args.no_stream,
         reset_memory=args.reset_memory,
         decoy=args.decoy,
+        temperature=max(0.0, min(1.5, float(args.temperature))),
         pause_sec=max(0.0, args.pause_sec),
     )
     results = run_rw_loop(cfg)

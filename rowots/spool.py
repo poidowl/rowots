@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -49,6 +50,20 @@ def _sanitize_text(text: str) -> str:
     cleaned = _sanitize_utf8(text).strip()
     if not cleaned:
         raise ValueError("text must not be empty")
+    return cleaned
+
+
+_GGUF_SHARD_RE = re.compile(r"(?:-\d{5}-of-\d{5})?\.gguf$", re.IGNORECASE)
+
+
+def _sanitize_model(model: str) -> str:
+    """Strip local drive/directory paths and .gguf shard suffixes from model IDs."""
+    cleaned = _sanitize_utf8(str(model or "")).strip()
+    if not cleaned:
+        return ""
+    if "\\" in cleaned or "/" in cleaned:
+        cleaned = re.split(r"[\\/]+", cleaned)[-1]
+    cleaned = _GGUF_SHARD_RE.sub("", cleaned).strip()
     return cleaned
 
 
@@ -140,7 +155,9 @@ class Spool:
         if topic:
             obj["topic"] = _sanitize_utf8(str(topic))
         if model:
-            obj["model"] = _sanitize_utf8(str(model))
+            clean_model = _sanitize_model(model)
+            if clean_model:
+                obj["model"] = clean_model
         if machine:
             obj["machine"] = _sanitize_utf8(str(machine))
         if clean_en:
