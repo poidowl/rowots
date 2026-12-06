@@ -126,15 +126,10 @@ class Spool:
             self.acks[seq] = {"seq": seq, "status": "aired", "reason": "no_air"}
             return seq
 
-        spool_text = (
-            f"{clean_text}\n{clean_en}｜{clean_text}"
-            if kind == "mc" and clean_en and "｜" not in clean_text
-            else clean_text
-        )
         obj: dict[str, Any] = {
             "seq": seq,
             "speaker": clean_speaker,
-            "text": spool_text,
+            "text": clean_text,
             "kind": kind,
             "round": safe_round,
         }
