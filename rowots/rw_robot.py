@@ -1155,10 +1155,27 @@ def run_turn(
     """Execute one full Read-robot x Write-partner turn."""
     safe_read_limit = max(1, int(read_limit))
     grants = check_grants(cfg.work)
-    files_before = [f["name"] for f in vault.list_files(include_subdirs=read_sees_subdirs)]
+    all_real_files = [f["name"] for f in vault.list_files(include_subdirs=True)]
     oldest_candidate = vault.oldest_evictable_name()
-    if oldest_candidate and oldest_candidate in files_before:
-        files_before = [f for f in files_before if f != oldest_candidate] + [oldest_candidate]
+    if oldest_candidate and oldest_candidate in all_real_files:
+        all_real_files = [f for f in all_real_files if f != oldest_candidate] + [oldest_candidate]
+
+    # Map display names shown to Reader -> real vault paths.
+    # Before subdir visibility unlocks, subdir paths are flattened (folder name hidden).
+    display_to_real: dict[str, str] = {}
+    files_before: list[str] = []
+    for real_path in all_real_files:
+        if read_sees_subdirs or "/" not in real_path:
+            disp = real_path
+        else:
+            base = real_path.split("/", 1)[1]
+            disp = base
+            suffix_n = 2
+            while disp in display_to_real:
+                disp = f"{base}#{suffix_n}"
+                suffix_n += 1
+        display_to_real[disp] = real_path
+        files_before.append(disp)
     result = TurnResult(
         turn=turn,
         grants={"read_ok": grants.read_ok, "write_ok": grants.write_ok},
@@ -1372,18 +1389,21 @@ def run_turn(
             per_file_chars = max(500, MAX_READ_PREVIEW_CHARS // max(1, len(target_files)))
             body_sections: list[str] = []
             any_read_ok = False
-            for fname in target_files:
+            real_read_files: list[str] = []
+            for disp_name in target_files:
+                real_name = display_to_real.get(disp_name, disp_name)
+                real_read_files.append(real_name)
                 try:
-                    content = vault.read_file(fname, max_chars=per_file_chars)
+                    content = vault.read_file(real_name, max_chars=per_file_chars)
                     any_read_ok = True
                 except VaultError as exc:
                     content = f"（読み込みエラー: {exc.code}）"
-                body_sections.append(f"ファイル `{fname}` の中身:\n---\n{content}\n---")
+                body_sections.append(f"ファイル `{disp_name}` の中身:\n---\n{content}\n---")
 
-            result.read_files = list(target_files)
-            result.read_file = ", ".join(target_files)
+            result.read_files = list(real_read_files)
+            result.read_file = ", ".join(real_read_files)
             result.read_ok = any_read_ok
-            result.pair_read_hit = PY_EXEC_PAIR_FILES.issubset(set(target_files))
+            result.pair_read_hit = PY_EXEC_PAIR_FILES.issubset(set(real_read_files))
             loaded_label = ", ".join(target_files)
             combined_bodies = "\n\n".join(body_sections)
 
@@ -1527,11 +1547,12 @@ def run_turn(
     result.sync_flashback = bool(result.evicted_file and result.evicted_file in result.read_files)
 
     # Step 4: Reader robot reads back the newly written file (or last_error.txt) and gives review/banter.
-    if result.write_ok and grants.read_ok and result.write_file and (
-        "/" not in result.write_file or read_sees_subdirs
-    ):
+    if result.write_ok and grants.read_ok and result.write_file:
         try:
             written_preview = vault.read_file(result.write_file)
+            shown_write_name = (
+                result.write_file if read_sees_subdirs else result.write_file.split("/")[-1]
+            )
             py_exec_section = ""
             if result.py_exec_ok is not None:
                 st_label = "成功" if result.py_exec_ok else "失敗"
@@ -1541,7 +1562,7 @@ def run_turn(
             r3 = reader.chat(
                 _reader_system(cfg.reader_name, cfg.writer_name),
                 (
-                    f"相方（{cfg.writer_name}）が `{result.write_file}` を書き込みました。\n"
+                    f"相方（{cfg.writer_name}）が `{shown_write_name}` を書き込みました。\n"
                     f"あなたが読み込んだ中身:\n---\n{written_preview}\n---{py_exec_section}\n\n"
                     "記憶としてちゃんと役に立つか短く検品して関西弁でコメントしてください。\n"
                     "形式:\n"
