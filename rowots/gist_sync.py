@@ -290,6 +290,7 @@ def parse_gist_command(body: str) -> tuple[str, str, str] | None:
         "/resume",
         "/say",
         "/drop",
+        "/temp",
     }
     if cmd not in valid:
         return None

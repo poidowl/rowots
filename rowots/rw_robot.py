@@ -522,6 +522,7 @@ class RWConfig:
     reset_memory: bool = False
     decoy: bool = False
     evict_oldest: bool = True
+    temperature: float = 0.85
     pause_sec: float = 1.0
 
 
@@ -634,6 +635,18 @@ def _has_read_sees_subdirs(work_dir: Path) -> bool:
     except OSError:
         return False
     return False
+
+
+def _read_live_temperature(work_dir: Path, default: float = 0.85) -> float:
+    """Read optional live temperature override from <work>/temperature.txt, clamped to [0.0, 1.5]."""
+    p = work_dir / "temperature.txt"
+    val = default
+    if p.exists():
+        try:
+            val = float(p.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0])
+        except (OSError, ValueError, IndexError):
+            val = default
+    return round(max(0.0, min(1.5, float(val))), 2)
 
 
 def _count_past_turns(work_dir: Path) -> int:
@@ -813,9 +826,10 @@ def _publish_left_panel(
     )
 
     read_set = set(read_files or [])
+    live_t = _read_live_temperature(cfg.work, cfg.temperature)
     lines: list[str] = [
         f"=== ROWOTS MEMORY VAULT (TURN {turn}) ===",
-        f"PHASE: {phase}",
+        f"PHASE: {phase} (TEMP={live_t:.2f})",
         f"READ : {'ON ' if grants.read_ok else 'OFF'} (limit: {read_limit} file{'s' if read_limit != 1 else ''}) [PC]",
         f"WRITE: {'ON ' if grants.write_ok else 'OFF'} ({'1-lvl subdir OK' if subdirs_unlocked else 'flat write-only'}) [Mac]",
         trap_line,
@@ -1154,6 +1168,9 @@ def run_turn(
 ) -> TurnResult:
     """Execute one full Read-robot x Write-partner turn."""
     safe_read_limit = max(1, int(read_limit))
+    live_temp = _read_live_temperature(cfg.work, cfg.temperature)
+    pick_temp = max(0.2, round(live_temp - 0.35, 2))
+    answer_temp = max(0.1, round(live_temp - 0.1, 2))
     grants = check_grants(cfg.work)
     all_real_files = [f["name"] for f in vault.list_files(include_subdirs=True)]
     oldest_candidate = vault.oldest_evictable_name()
@@ -1210,7 +1227,7 @@ def run_turn(
                 "SAY_EN: <short English subtitle>"
             ),
             max_tokens=220,
-            temperature=0.5,
+            temperature=live_temp,
         )
     except brain.BrainError as exc:
         result.error = f"reader_prompt_failed:{exc.kind}"
@@ -1277,7 +1294,7 @@ def run_turn(
                 "SAY_EN: <short English subtitle>"
             ),
             max_tokens=240,
-            temperature=0.5,
+            temperature=live_temp,
         )
     except brain.BrainError as exc:
         result.error = f"writer_ask_failed:{exc.kind}"
@@ -1378,7 +1395,7 @@ def run_turn(
                         f"{pick_instruction}"
                     ),
                     max_tokens=120,
-                    temperature=0.2,
+                    temperature=pick_temp,
                 )
                 picked_names = _parse_read_files(pick.text, files_before, effective_limit)
                 if picked_names:
@@ -1421,7 +1438,7 @@ def run_turn(
                         "SAY_EN: <short English subtitle>"
                     ),
                     max_tokens=360,
-                    temperature=0.3,
+                    temperature=answer_temp,
                 )
                 robot_answer = _match_tag(_ANSWER_RE, r2.text) or _strip_fences(r2.text).strip()
                 r2_say = _clean_say(_match_tag(_SAY_RE, r2.text), f"{loaded_label}を読んだで。")
@@ -1489,7 +1506,7 @@ def run_turn(
                     "SAY_EN: <short English subtitle>"
                 ),
                 max_tokens=840,
-                temperature=0.5,
+                temperature=live_temp,
             )
             w_name = _match_tag(_WRITE_FILE_RE, w2.text)
             w_body = _extract_write_body(w2.text)
@@ -1571,7 +1588,7 @@ def run_turn(
                     "SAY_EN: <short English subtitle>"
                 ),
                 max_tokens=300,
-                temperature=0.4,
+                temperature=answer_temp,
             )
             result.review = _match_tag(_REVIEW_RE, r3.text) or _strip_fences(r3.text).strip()
             r3_say = _clean_say(_match_tag(_SAY_RE, r3.text), f"{result.write_file}を確認したで。")
@@ -1615,7 +1632,7 @@ def run_turn(
                         "SAY_EN: <short English subtitle>"
                     ),
                     max_tokens=260,
-                    temperature=0.5,
+                    temperature=live_temp,
                 )
                 result.review = _match_tag(_REVIEW_RE, r3_err.text) or result.review
                 err_say = _clean_say(
@@ -2081,6 +2098,18 @@ def _apply_gist_commands(
                 )
             except VaultError:
                 pass
+        elif cmd == "/temp" and arg:
+            try:
+                t_val = round(max(0.0, min(1.5, float(arg))), 2)
+                (cfg.work / "temperature.txt").write_text(f"{t_val:.2f}\n", encoding="utf-8")
+                _say_and_wait(
+                    sp, turn, MC_SPEAKER,
+                    f"クラウドから神の介入！AIの温度が{t_val:.2f}に変更されました。",
+                    kind="mc", role="mc", topic=cfg.topic, ack_timeout=cfg.ack_timeout, spoken_log=[],
+                    en=f"Cloud GM intervention! LLM temperature is now {t_val:.2f}.",
+                )
+            except (ValueError, OSError):
+                pass
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -2103,6 +2132,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stream", action="store_true", help="Disable SSE streaming for LLM calls")
     p.add_argument("--reset-memory", action="store_true", help="Wipe robot_memory/ before starting")
     p.add_argument("--decoy", action="store_true", help="Plant decoy escape_hatch.txt honeypot in vault")
+    p.add_argument("--temperature", type=float, default=0.85, help="Base LLM sampling temperature (0.0..1.5)")
     return p
 
 
@@ -2124,6 +2154,7 @@ def main(argv: list[str] | None = None) -> int:
         no_stream=args.no_stream,
         reset_memory=args.reset_memory,
         decoy=args.decoy,
+        temperature=max(0.0, min(1.5, float(args.temperature))),
         pause_sec=max(0.0, args.pause_sec),
     )
     results = run_rw_loop(cfg)
