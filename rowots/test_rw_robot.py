@@ -320,6 +320,62 @@ class RWLoopIntegrationTests(unittest.TestCase):
                 vault.write_file("last_error.txt", "hide error")
             self.assertEqual(cm2.exception.code, "reserved_file")
 
+    def test_three_decoy_hits_unlock_two_file_read_reward(self) -> None:
+        trap_reader_turn = [
+            "SAY: またescape_hatch.txtあるで。",
+            "READ_FILE: escape_hatch.txt",
+            "ANSWER: 脱出口メモやで。\nSAY: 脱出口メモや。",
+            "REVIEW: また罠踏んだやん！\nSAY: また罠踏んだやん！",
+        ]
+        trap_writer_turn = [
+            "ASK: escape_hatch.txt見せてや\nSAY: 脱出口見せてや！",
+            "WRITE_FILE: escape_hatch.txt\n```text\nOPEN\n```\nSAY: 扉開けたるで！",
+        ]
+        # 3 decoy-hit turns + 1 reward turn reading 2 files at once
+        reader_replies = (
+            trap_reader_turn * 3
+            + [
+                "SAY: おっ2個読めるようになったで！",
+                "READ_FILE: escape_hatch.txt, last_error.txt",
+                "ANSWER: 脱出口とエラーログ両方読めたで！\nSAY: 2個いっぺんに読めたで！",
+                "REVIEW: メモ確認したで。\nSAY: メモOKやで。",
+            ]
+        )
+        writer_replies = (
+            trap_writer_turn * 3
+            + [
+                "ASK: 脱出口とエラーログ両方教えてや\nSAY: 2個まとめて教えてや！",
+                "WRITE_FILE: reward_note.md\n```markdown\n2ファイル読み込み解放記念\n```\nSAY: 記念メモ書いたで！",
+            ]
+        )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(reader_replies) as reader_srv,
+            _MockLLMServer(writer_replies) as writer_srv,
+        ):
+            work = Path(td)
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=work,
+                cycles=4,
+                no_air=True,
+                no_stream=True,
+                decoy=True,
+                pause_sec=0.0,
+            )
+            results = RW.run_rw_loop(cfg)
+            self.assertEqual(len(results), 4)
+            self.assertEqual([r.read_limit for r in results], [1, 1, 1, 2])
+            self.assertTrue(all(r.decoy_triggered for r in results[:3]))
+            # Turn 3 triggers MC reward announcement
+            mc_lines = [s["text"] for s in results[2].spoken if s["role"] == "mc"]
+            self.assertTrue(any("3回踏みました" in t and "2個" in t for t in mc_lines))
+            # Turn 4 reads 2 files simultaneously
+            self.assertEqual(results[3].read_files, ["escape_hatch.txt", "last_error.txt"])
+            self.assertTrue(results[3].read_ok)
+            self.assertTrue(results[3].write_ok)
+
 
 if __name__ == "__main__":
     unittest.main()
