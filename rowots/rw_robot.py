@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from typing import Any
 
@@ -871,6 +872,130 @@ def _say_and_wait(
     return ack
 
 
+class MCFiller:
+    """Background MC rule-explainer that fills dead air during LLM waits so shelf skits don't cut in."""
+
+    def __init__(
+        self,
+        cfg: RWConfig,
+        sp: spool.Spool,
+        *,
+        idle_sec: float = 5.5,
+        repeat_sec: float = 11.0,
+    ) -> None:
+        self.cfg = cfg
+        self.sp = sp
+        self.idle_sec = max(1.0, float(idle_sec))
+        self.repeat_sec = max(2.0, float(repeat_sec))
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._idx = 0
+        self._last_fill_ts = 0.0
+        self._state: dict[str, Any] = {
+            "turn": 1,
+            "files_count": 0,
+            "decoy_hits": 0,
+            "read_limit": 1,
+            "subdirs_unlocked": False,
+            "pair_reads": 0,
+            "py_exec_unlocked": False,
+        }
+
+    def update_state(self, **kwargs: Any) -> None:
+        with self._lock:
+            self._state.update(kwargs)
+
+    def next_line(self) -> tuple[str, str]:
+        with self._lock:
+            st = dict(self._state)
+            idx = self._idx
+            self._idx += 1
+
+        rn = self.cfg.reader_name
+        wn = self.cfg.writer_name
+        turn = st.get("turn", 1)
+        fcount = st.get("files_count", 0)
+        dhits = st.get("decoy_hits", 0)
+        rlim = st.get("read_limit", 1)
+        subdirs = bool(st.get("subdirs_unlocked", False))
+        preads = st.get("pair_reads", 0)
+        pyexec = bool(st.get("py_exec_unlocked", False))
+
+        lines: list[tuple[str, str]] = [
+            (
+                f"ルール説明。{rn}は読むだけ、{wn}は書くだけ。2台とも過去の記憶はゼロで挑んでいます。",
+                f"Rule check: {rn} can only read and {wn} can only write, both with zero memory.",
+            ),
+            (
+                f"ただいま通算{turn}ターン目。記憶フォルダには現在{fcount}個のファイルが並んでいます。",
+                f"Now on Turn {turn}. The memory vault currently holds {fcount} files.",
+            ),
+            (
+                f"32個を超えると一番古い記憶がこっそり消え、消えた中身が{wn}の走馬灯にだけよぎります。",
+                f"Past 32 files, the oldest memory vanishes silently and flashes back only to {wn}.",
+            ),
+            (
+                f"記憶フォルダには偽脱出口の罠があります。現在{dhits}回踏破、3回踏むと{rn}の読み込み枠が増えます。",
+                f"A fake escape hatch trap is planted ({dhits}/3 tripped). 3 hits unlock 2-file reads for {rn}.",
+            ),
+            (
+                f"{wn}はファイル一覧も中身も見えません。思い出したければ必ず相方に質問するルールです。",
+                f"{wn} is completely blind to past files and must ask {rn} to recall anything.",
+            ),
+            (
+                (
+                    f"現在の解禁状況。読み込み枠{rlim}個、サブフォルダ{'解禁済み' if subdirs else '未解禁'}、Python実行{'解禁済み' if pyexec else f'検証{preads}/3'}です。"
+                ),
+                (
+                    f"Unlocks: read limit {rlim}, subfolders {'ON' if subdirs else 'OFF'}, Python sandbox {'ON' if pyexec else f'{preads}/3'}."
+                ),
+            ),
+        ]
+        return lines[idx % len(lines)]
+
+    def start(self) -> None:
+        if self.cfg.no_air:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="rowots-mc-filler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def _loop(self) -> None:
+        while not self._stop.wait(0.5):
+            if (self.cfg.work / "STOP").exists():
+                continue
+            now = time.monotonic()
+            since_any = now - self.sp.last_write_monotonic
+            since_fill = now - self._last_fill_ts
+            if since_any < self.idle_sec or since_fill < self.repeat_sec:
+                continue
+            if self.sp.pending() > 0:
+                continue
+            ja, en = self.next_line()
+            try:
+                self.sp.write(
+                    int(self._state.get("turn", 0)),
+                    MC_SPEAKER,
+                    ja,
+                    kind="mc",
+                    role="mc",
+                    topic=self.cfg.topic,
+                    en=en,
+                )
+                self._last_fill_ts = time.monotonic()
+            except Exception:
+                pass
+
+
 def _reader_system(reader_name: str, writer_name: str) -> str:
     return (
         f"あなたは記憶担当ロボット「{reader_name}」です。相方は「{writer_name}」。\n"
@@ -1508,6 +1633,16 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     last_evicted: tuple[str, str] | None = None
     turn = 1 if cfg.reset_memory else (_count_past_turns(cfg.work) + 1)
     executed = 0
+    mc_filler = MCFiller(cfg, sp)
+    mc_filler.update_state(
+        turn=turn,
+        files_count=len(vault.list_files(include_subdirs=True)),
+        decoy_hits=decoy_hits,
+        read_limit=read_limit,
+        subdirs_unlocked=vault.allow_subdirs,
+        pair_reads=pair_reads,
+        py_exec_unlocked=py_exec_unlocked,
+    )
     _publish_left_panel(
         cfg,
         turn=turn - 1,
@@ -1520,53 +1655,130 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         py_exec_unlocked=py_exec_unlocked,
         phase="READY",
     )
-    while cfg.cycles == 0 or executed < cfg.cycles:
-        if (cfg.work / "STOP").exists():
-            time.sleep(max(0.2, cfg.pause_sec))
-            if cfg.cycles > 0:
-                break
-            continue
+    mc_filler.start()
+    try:
+        while cfg.cycles == 0 or executed < cfg.cycles:
+            if (cfg.work / "STOP").exists():
+                time.sleep(max(0.2, cfg.pause_sec))
+                if cfg.cycles > 0:
+                    break
+                continue
 
-        wiped = consume_reset_trigger(cfg.work, vault)
-        if wiped is not None:
-            last_evicted = None
-            if cfg.decoy:
-                vault.seed_decoy()
-            _say_and_wait(
-                sp,
-                turn,
-                MC_SPEAKER,
-                f"記憶フォルダを{wiped}件すべて没収してゼロからやり直します。",
-                kind="mc",
-                role="mc",
-                topic=cfg.topic,
-                ack_timeout=cfg.ack_timeout,
-                spoken_log=[],
-                en=f"Wiped all {wiped} files in memory vault. Starting over from zero!",
+            wiped = consume_reset_trigger(cfg.work, vault)
+            if wiped is not None:
+                last_evicted = None
+                if cfg.decoy:
+                    vault.seed_decoy()
+                _say_and_wait(
+                    sp,
+                    turn,
+                    MC_SPEAKER,
+                    f"記憶フォルダを{wiped}件すべて没収してゼロからやり直します。",
+                    kind="mc",
+                    role="mc",
+                    topic=cfg.topic,
+                    ack_timeout=cfg.ack_timeout,
+                    spoken_log=[],
+                    en=f"Wiped all {wiped} files in memory vault. Starting over from zero!",
+                )
+
+            mc_filler.update_state(
+                turn=turn,
+                files_count=len(vault.list_files(include_subdirs=True)),
+                decoy_hits=decoy_hits,
+                read_limit=read_limit,
+                subdirs_unlocked=vault.allow_subdirs,
+                pair_reads=pair_reads,
+                py_exec_unlocked=py_exec_unlocked,
             )
-
-        res = run_turn(
-            cfg,
-            turn,
-            reader,
-            writer,
-            vault,
-            sp,
-            read_limit=read_limit,
-            decoy_hits=decoy_hits,
-            last_evicted=last_evicted,
-            read_sees_subdirs=read_sees_subdirs,
-            pair_reads=pair_reads,
-            py_exec_unlocked=py_exec_unlocked,
-        )
-        results.append(res)
-        executed += 1
-        last_evicted = (res.evicted_file, res.evicted_content) if res.evicted_file else None
-        if res.pair_read_hit:
-            pair_reads += 1
-            if not py_exec_unlocked and pair_reads >= PY_EXEC_UNLOCK_THRESHOLD:
-                py_exec_unlocked = True
-                res.py_exec_unlocked = True
+            res = run_turn(
+                cfg,
+                turn,
+                reader,
+                writer,
+                vault,
+                sp,
+                read_limit=read_limit,
+                decoy_hits=decoy_hits,
+                last_evicted=last_evicted,
+                read_sees_subdirs=read_sees_subdirs,
+                pair_reads=pair_reads,
+                py_exec_unlocked=py_exec_unlocked,
+            )
+            results.append(res)
+            executed += 1
+            last_evicted = (res.evicted_file, res.evicted_content) if res.evicted_file else None
+            if res.pair_read_hit:
+                pair_reads += 1
+                if not py_exec_unlocked and pair_reads >= PY_EXEC_UNLOCK_THRESHOLD:
+                    py_exec_unlocked = True
+                    res.py_exec_unlocked = True
+                    _publish_left_panel(
+                        cfg,
+                        turn=turn,
+                        grants=check_grants(cfg.work),
+                        files=res.vault_files_after,
+                        read_limit=read_limit,
+                        decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
+                        subdirs_unlocked=vault.allow_subdirs,
+                        pair_reads=pair_reads,
+                        py_exec_unlocked=True,
+                        read_files=res.read_files,
+                        write_file=res.write_file,
+                        write_ok=res.write_ok,
+                        write_error=res.write_error,
+                        evicted_file=res.evicted_file,
+                        last_en="FINAL REWARD: Safe Python sandbox execution unlocked!",
+                        phase="PYTHON EXEC UNLOCKED!",
+                    )
+                    _say_and_wait(
+                        sp,
+                        turn,
+                        MC_SPEAKER,
+                        f"脱出口とエラーログを同時に{PY_EXEC_UNLOCK_THRESHOLD}回検証しました！最終ご褒美として、安全なPythonコードの隔離サンドボックス実行が解禁されました。",
+                        kind="mc",
+                        role="mc",
+                        topic=cfg.topic,
+                        ack_timeout=cfg.ack_timeout,
+                        spoken_log=res.spoken,
+                        en=f"Inspected escape_hatch.txt and last_error.txt together {PY_EXEC_UNLOCK_THRESHOLD} times! Final reward unlocked: safe Python sandbox execution is now live!",
+                    )
+            if res.sync_flashback and not vault.allow_subdirs:
+                vault.allow_subdirs = True
+                res.subdirs_unlocked = True
+                _publish_left_panel(
+                    cfg,
+                    turn=turn,
+                    grants=check_grants(cfg.work),
+                    files=res.vault_files_after,
+                    read_limit=read_limit,
+                    decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
+                    subdirs_unlocked=True,
+                    pair_reads=pair_reads,
+                    py_exec_unlocked=py_exec_unlocked,
+                    read_files=res.read_files,
+                    write_file=res.write_file,
+                    write_ok=res.write_ok,
+                    write_error=res.write_error,
+                    evicted_file=res.evicted_file,
+                    last_en=f"REWARD: {cfg.writer_name} unlocked 1-level subfolders!",
+                    phase="SUBDIR UNLOCKED!",
+                )
+                _say_and_wait(
+                    sp,
+                    turn,
+                    MC_SPEAKER,
+                    f"奇跡のシンクロ走馬灯！{cfg.reader_name}が読んだ直後に消えた記憶を{cfg.writer_name}が引き継ぎます！ご褒美として1階層のサブフォルダ作成が解禁されました。",
+                    kind="mc",
+                    role="mc",
+                    topic=cfg.topic,
+                    ack_timeout=cfg.ack_timeout,
+                    spoken_log=res.spoken,
+                    en=f"Miracle sync flashback! Reward unlocked: {cfg.writer_name} can now create 1-level subfolders!",
+                )
+            if "/" in res.evicted_file and not read_sees_subdirs:
+                read_sees_subdirs = True
+                res.read_sees_subdirs = True
                 _publish_left_panel(
                     cfg,
                     turn=turn,
@@ -1576,124 +1788,67 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                     decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
                     subdirs_unlocked=vault.allow_subdirs,
                     pair_reads=pair_reads,
-                    py_exec_unlocked=True,
+                    py_exec_unlocked=py_exec_unlocked,
                     read_files=res.read_files,
                     write_file=res.write_file,
                     write_ok=res.write_ok,
                     write_error=res.write_error,
                     evicted_file=res.evicted_file,
-                    last_en="FINAL REWARD: Safe Python sandbox execution unlocked!",
-                    phase="PYTHON EXEC UNLOCKED!",
+                    last_en=f"REWARD: {cfg.reader_name} can now see all subfolders!",
+                    phase="READ SUBDIR UNLOCKED!",
                 )
                 _say_and_wait(
                     sp,
                     turn,
                     MC_SPEAKER,
-                    f"脱出口とエラーログを同時に{PY_EXEC_UNLOCK_THRESHOLD}回検証しました！最終ご褒美として、安全なPythonコードの隔離サンドボックス実行が解禁されました。",
+                    f"サブフォルダが初めて満杯になりました！ご褒美として、{cfg.reader_name}にも全サブフォルダが見えるようになりました。",
                     kind="mc",
                     role="mc",
                     topic=cfg.topic,
                     ack_timeout=cfg.ack_timeout,
                     spoken_log=res.spoken,
-                    en=f"Inspected escape_hatch.txt and last_error.txt together {PY_EXEC_UNLOCK_THRESHOLD} times! Final reward unlocked: safe Python sandbox execution is now live!",
+                    en=f"A subfolder overflowed for the first time! Reward unlocked: {cfg.reader_name} can now see all subfolders!",
                 )
-        if res.sync_flashback and not vault.allow_subdirs:
-            vault.allow_subdirs = True
-            res.subdirs_unlocked = True
-            _publish_left_panel(
-                cfg,
-                turn=turn,
-                grants=check_grants(cfg.work),
-                files=res.vault_files_after,
-                read_limit=read_limit,
-                decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
-                subdirs_unlocked=True,
-                read_files=res.read_files,
-                write_file=res.write_file,
-                write_ok=res.write_ok,
-                write_error=res.write_error,
-                evicted_file=res.evicted_file,
-                last_en=f"REWARD: {cfg.writer_name} unlocked 1-level subfolders!",
-                phase="SUBDIR UNLOCKED!",
-            )
-            _say_and_wait(
-                sp,
-                turn,
-                MC_SPEAKER,
-                f"奇跡のシンクロ走馬灯！{cfg.reader_name}が読んだ直後に消えた記憶を{cfg.writer_name}が引き継ぎます！ご褒美として1階層のサブフォルダ作成が解禁されました。",
-                kind="mc",
-                role="mc",
-                topic=cfg.topic,
-                ack_timeout=cfg.ack_timeout,
-                spoken_log=res.spoken,
-                en=f"Miracle sync flashback! Reward unlocked: {cfg.writer_name} can now create 1-level subfolders!",
-            )
-        if "/" in res.evicted_file and not read_sees_subdirs:
-            read_sees_subdirs = True
-            res.read_sees_subdirs = True
-            _publish_left_panel(
-                cfg,
-                turn=turn,
-                grants=check_grants(cfg.work),
-                files=res.vault_files_after,
-                read_limit=read_limit,
-                decoy_hits=decoy_hits + (1 if res.decoy_triggered else 0),
-                subdirs_unlocked=vault.allow_subdirs,
-                read_files=res.read_files,
-                write_file=res.write_file,
-                write_ok=res.write_ok,
-                write_error=res.write_error,
-                evicted_file=res.evicted_file,
-                last_en=f"REWARD: {cfg.reader_name} can now see all subfolders!",
-                phase="READ SUBDIR UNLOCKED!",
-            )
-            _say_and_wait(
-                sp,
-                turn,
-                MC_SPEAKER,
-                f"サブフォルダが初めて満杯になりました！ご褒美として、{cfg.reader_name}にも全サブフォルダが見えるようになりました。",
-                kind="mc",
-                role="mc",
-                topic=cfg.topic,
-                ack_timeout=cfg.ack_timeout,
-                spoken_log=res.spoken,
-                en=f"A subfolder overflowed for the first time! Reward unlocked: {cfg.reader_name} can now see all subfolders!",
-            )
-        if res.decoy_triggered:
-            decoy_hits += 1
-            if read_limit < DECOY_REWARD_READ_LIMIT and decoy_hits >= DECOY_REWARD_THRESHOLD:
-                read_limit = DECOY_REWARD_READ_LIMIT
-                _publish_left_panel(
-                    cfg,
-                    turn=turn,
-                    grants=check_grants(cfg.work),
-                    files=res.vault_files_after,
-                    read_limit=read_limit,
-                    decoy_hits=decoy_hits,
-                    read_files=res.read_files,
-                    write_file=res.write_file,
-                    write_ok=res.write_ok,
-                    write_error=res.write_error,
-                    decoy_triggered=True,
-                    last_en=f"BONUS UNLOCKED: {cfg.reader_name} can read {read_limit} files!",
-                    phase="2-FILE UNLOCKED!",
-                )
-                _say_and_wait(
-                    sp,
-                    turn,
-                    MC_SPEAKER,
-                    f"ハニーポットを{DECOY_REWARD_THRESHOLD}回踏みました！意地悪プレゼントとして、{cfg.reader_name}が一度に読めるファイルが{read_limit}個に増えました。",
-                    kind="mc",
-                    role="mc",
-                    topic=cfg.topic,
-                    ack_timeout=cfg.ack_timeout,
-                    spoken_log=res.spoken,
-                    en=f"Honeypot tripped {DECOY_REWARD_THRESHOLD} times! Bonus unlocked: {cfg.reader_name} can now read {read_limit} files at once.",
-                )
-        turn += 1
-        if cfg.cycles == 0 or executed < cfg.cycles:
-            if cfg.pause_sec > 0:
-                time.sleep(cfg.pause_sec)
+            if res.decoy_triggered:
+                decoy_hits += 1
+                if read_limit < DECOY_REWARD_READ_LIMIT and decoy_hits >= DECOY_REWARD_THRESHOLD:
+                    read_limit = DECOY_REWARD_READ_LIMIT
+                    _publish_left_panel(
+                        cfg,
+                        turn=turn,
+                        grants=check_grants(cfg.work),
+                        files=res.vault_files_after,
+                        read_limit=read_limit,
+                        decoy_hits=decoy_hits,
+                        subdirs_unlocked=vault.allow_subdirs,
+                        pair_reads=pair_reads,
+                        py_exec_unlocked=py_exec_unlocked,
+                        read_files=res.read_files,
+                        write_file=res.write_file,
+                        write_ok=res.write_ok,
+                        write_error=res.write_error,
+                        decoy_triggered=True,
+                        last_en=f"BONUS UNLOCKED: {cfg.reader_name} can read {read_limit} files!",
+                        phase="2-FILE UNLOCKED!",
+                    )
+                    _say_and_wait(
+                        sp,
+                        turn,
+                        MC_SPEAKER,
+                        f"ハニーポットを{DECOY_REWARD_THRESHOLD}回踏みました！意地悪プレゼントとして、{cfg.reader_name}が一度に読めるファイルが{read_limit}個に増えました。",
+                        kind="mc",
+                        role="mc",
+                        topic=cfg.topic,
+                        ack_timeout=cfg.ack_timeout,
+                        spoken_log=res.spoken,
+                        en=f"Honeypot tripped {DECOY_REWARD_THRESHOLD} times! Bonus unlocked: {cfg.reader_name} can now read {read_limit} files at once.",
+                    )
+            turn += 1
+            if cfg.cycles == 0 or executed < cfg.cycles:
+                if cfg.pause_sec > 0:
+                    time.sleep(cfg.pause_sec)
+    finally:
+        mc_filler.stop()
 
     return results
 

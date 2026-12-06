@@ -68,6 +68,8 @@ class Spool:
         self.no_air: bool = bool(no_air)
         self._out: TextIO = stream_out if stream_out is not None else sys.stdout
         self._last_seq: int = 0
+        self._lock = threading.Lock()
+        self.last_write_monotonic: float = time.monotonic()
         self.acks: dict[int, dict[str, Any]] = {}
         self._ack_pos: int = 0
         self._ack_inode: tuple[int, int] | None = None
@@ -81,10 +83,11 @@ class Spool:
 
     def next_seq(self) -> int:
         """Allocate a strictly monotonic positive u64 sequence number."""
-        candidate = int(time.time() * 1000) * 10
-        seq = max(candidate, self._last_seq + 1, 1)
-        self._last_seq = seq
-        return seq
+        with self._lock:
+            candidate = int(time.time() * 1000) * 10
+            seq = max(candidate, self._last_seq + 1, 1)
+            self._last_seq = seq
+            return seq
 
     def write(
         self,
@@ -158,6 +161,7 @@ class Spool:
             f.write(payload)
             f.flush()
         os.replace(tmp_path, final_path)
+        self.last_write_monotonic = time.monotonic()
         return seq
 
     def pending(self) -> int:

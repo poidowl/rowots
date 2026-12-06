@@ -553,6 +553,19 @@ class RWLoopIntegrationTests(unittest.TestCase):
             if results[1].py_exec_ok:
                 self.assertIn("42", results[1].py_exec_output)
 
+    def test_mc_filler_generates_bilingual_rule_explanations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            cfg = RW.RWConfig(work=work, no_air=True)
+            sp = RW.spool.Spool(work, no_air=True)
+            filler = RW.MCFiller(cfg, sp)
+            filler.update_state(turn=105, files_count=32, decoy_hits=2, read_limit=1)
+            lines = [filler.next_line() for _ in range(6)]
+            self.assertEqual(len(lines), 6)
+            self.assertTrue(all(ja and en for ja, en in lines))
+            self.assertTrue(any("105ターン" in ja and "32個" in ja for ja, _ in lines))
+            self.assertTrue(any("2回踏破" in ja for ja, _ in lines))
+
 
 if __name__ == "__main__":
     unittest.main()
