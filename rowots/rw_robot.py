@@ -1054,30 +1054,31 @@ def _publish_left_panel(
         card_lines.append(_clean_panel_text(f"SAY  : {last_en}", 42))
 
     # --- Left column (non-card): English ASK & ANSWER dialogue for big-font scrolling ---
+    reader_label = "Read🤖" if cfg.reader_name == "rowot read" else cfg.reader_name
     left_lines: list[str] = []
     ask_clean = _clean_panel_text(ask, 280)
     ans_clean = _clean_panel_text(answer, 420)
     rev_clean = _clean_panel_text(review, 240)
 
     if ask_clean and ask_clean.upper() != "NONE":
-        left_lines.append(f"[ASK] {cfg.writer_name} -> {cfg.reader_name}")
+        left_lines.append(f"[ASK] {cfg.writer_name} -> {reader_label}")
         left_lines.append(ask_clean)
         if ans_clean:
             src_label = f" ({', '.join(read_files)})" if read_files else ""
-            left_lines.append(f"[ANSWER] {cfg.reader_name}{src_label}")
+            left_lines.append(f"[ANSWER] {reader_label}{src_label}")
             left_lines.append(ans_clean)
         elif phase == "ASKING":
-            left_lines.append(f"[ANSWER] {cfg.reader_name}")
+            left_lines.append(f"[ANSWER] {reader_label}")
             left_lines.append("(Searching & reading memory vault...)")
     elif ask_clean.upper() == "NONE":
         left_lines.append(f"[ASK] {cfg.writer_name}")
         left_lines.append("(No question -> writing directly)")
     else:
         left_lines.append(f"[TURN {turn}] {phase}")
-        left_lines.append(f"{cfg.reader_name} x {cfg.writer_name} standing by...")
+        left_lines.append(f"{reader_label} x {cfg.writer_name} standing by...")
 
     if rev_clean:
-        left_lines.append(f"[REVIEW] {cfg.reader_name}")
+        left_lines.append(f"[REVIEW] {reader_label}")
         left_lines.append(rev_clean)
 
     start_ev = {
