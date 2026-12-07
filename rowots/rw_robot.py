@@ -271,16 +271,22 @@ class MemoryVault:
             text = text[:max_chars] + "\n... (truncated)"
         return text
 
-    def write_file(self, name: str, content: str) -> dict[str, Any]:
+    def write_file(self, name: str, content: str, *, allow_txt: bool = False) -> dict[str, Any]:
         """Validate and atomically write a file into the vault.
 
         Enforces No Gate, No Exec: `.py` files must pass `sandbox.check_python_code()`.
+        `.txt` is reserved for system/host files unless `allow_txt=True`.
         """
         target, rel_name = self._safe_path(name)
         if target.name == DECOY_FILE:
             raise VaultError("decoy_trap", "escape_hatch.txt は偽脱出口（ハニーポット）です")
         if target.name in HOST_RESERVED_FILES:
             raise VaultError("reserved_file", f"{target.name} はホスト専用ファイルのため上書きできません")
+        if target.suffix == ".txt" and not allow_txt:
+            raise VaultError(
+                "txt_system_only",
+                ".txt はシステム専用拡張子のため書き込めません（.md / .json / .py を使ってください）",
+            )
 
         clean_content = _sanitize_utf8(content or "")
         if not clean_content.strip():
@@ -1220,7 +1226,7 @@ def _writer_system(reader_name: str, writer_name: str) -> str:
         "- 過去の内容を知りたければ必ずロボットに質問（ASK）してください。\n"
         f"- あなた専用の{MAX_REGISTER_CHARS}文字英語レジスタ（次ターンに引き継ぐ短期メモ・頭の上に表示）があります。REG: <{MAX_REGISTER_CHARS}文字以内の短い英語メモ> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
         "- ASK は画面表示用なので、簡潔で自然な英語で書いてください。\n"
-        "- ファイル名は英数字とハイフン/アンダースコアのみ、拡張子は .txt / .md / .json / .py のいずれか。\n"
+        "- ファイル名は英数字とハイフン/アンダースコアのみ、拡張子は .md / .json / .py のいずれか（.txt はシステム専用のため書き込み不可）。\n"
         "- .py を書く場合、subprocess / os.system / socket / eval / exec 等の危険な処理だけでなく、ファイル読み書き（open や pathlib）も禁止です。純粋な計算・文字列処理と print のみ使えます。\n"
         "- SAY は音声読み上げ（TTS）用なので関西弁で35文字以内のキレのある一言にしてください。\n"
         "- SAY_EN は英語フラッシュ字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
@@ -1616,10 +1622,10 @@ def run_turn(
                     f"{cfg.reader_name}ロボからの回答: {robot_answer}\n"
                     f"{flashback_note}"
                     f"{py_exec_hint}\n"
-                    "記憶フォルダに保存するファイルを1つ書いてください（.txt / .md / .json / .py）。\n"
+                    "記憶フォルダに保存するファイルを1つ書いてください（.md / .json / .py、.txt はシステム専用）。\n"
                     "形式:\n"
-                    "WRITE_FILE: <ファイル名 例: log.txt または test.py>\n"
-                    "```txt\n<ファイルの中身>\n```\n"
+                    "WRITE_FILE: <ファイル名 例: log.md または test.py>\n"
+                    "```md\n<ファイルの中身>\n```\n"
                     f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
@@ -2222,7 +2228,7 @@ def _apply_gist_commands(
             )
         elif cmd == "/drop" and arg and body:
             try:
-                vault.write_file(arg, body)
+                vault.write_file(arg, body, allow_txt=True)
                 _say_and_wait(
                     sp, turn, MC_SPEAKER,
                     f"クラウドから謎のファイルが記憶フォルダに舞い降りました。",
