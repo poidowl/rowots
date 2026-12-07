@@ -1702,16 +1702,16 @@ def run_turn(
                     result.decoy_triggered = True
                     w2_say = _clean_say("うわっ、脱出口や思たら罠やったんかい！", "罠に引っかかったわ。")
                     w2_en = "Whoa, that escape hatch was a trap!"
+                    vault.record_error(
+                        turn,
+                        w_name,
+                        exc.code,
+                        exc.detail,
+                        decoy_hit_num=decoy_hits + 1,
+                    )
                 else:
                     w2_say = _clean_say(f"おっと関所に弾かれたわ（{exc.code}）。", "関所に弾かれたわ。")
                     w2_en = f"Oops, blocked by the gate ({exc.code})!"
-                vault.record_error(
-                    turn,
-                    w_name,
-                    exc.code,
-                    exc.detail,
-                    decoy_hit_num=(decoy_hits + 1 if exc.code == "decoy_trap" else None),
-                )
 
             _say_and_wait(
                 sp,
@@ -1794,15 +1794,28 @@ def run_turn(
             err_model = ""
             err_tps: float | None = None
             try:
-                err_preview = vault.read_file(ERROR_LOG_FILE)
+                if result.decoy_triggered:
+                    err_preview = vault.read_file(ERROR_LOG_FILE)
+                    err_intro = (
+                        f"相方（{cfg.writer_name}）の書き込みが関所で弾かれ、"
+                        f"`{ERROR_LOG_FILE}` がポコッと出てきました。\n"
+                    )
+                else:
+                    err_preview = (
+                        f"対象ファイル: {result.write_file or '(未指定)'}\n"
+                        f"エラー内容: {result.write_error}"
+                    )
+                    err_intro = (
+                        f"相方（{cfg.writer_name}）の書き込みが関所で弾かれました"
+                        "（通常の書き損じのためエラーファイルは生成されていません）。\n"
+                    )
                 r3_err = reader.chat(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
-                        f"相方（{cfg.writer_name}）の書き込みが関所で弾かれ、"
-                        f"`{ERROR_LOG_FILE}` がポコッと出てきました。\n"
+                        f"{err_intro}"
                         f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
-                        f"あなたが読み込んだエラーログ:\n---\n{err_preview}\n---\n\n"
-                        "このエラーログを読んで落胆しつつ英語でレビューし、SAYは関西弁でツッコんでください。\n"
+                        f"エラー情報:\n---\n{err_preview}\n---\n\n"
+                        "このエラー内容を見て落胆しつつ英語でレビューし、SAYは関西弁でツッコんでください。\n"
                         "形式:\n"
                         "REVIEW: <concise witty English comment on the error>\n"
                         f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"

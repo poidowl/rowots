@@ -853,6 +853,41 @@ class RWLoopIntegrationTests(unittest.TestCase):
             r_now, w_now = RW._load_registers(work)
             self.assertEqual((r_now, w_now), (RW.LOCKED_READER_PHRASE, RW.LOCKED_WRITER_PHRASE))
 
+    def test_non_honeypot_write_error_does_not_create_or_overwrite_last_error_txt(self) -> None:
+        r_turn = [
+            "SAY: いくで。\nSAY_EN: Let's go.",
+            "REVIEW: Blocked for using txt.\nSAY: txtはあかんやろ！\nSAY_EN: No txt allowed!",
+        ]
+        w_turn = [
+            "ASK: NONE\nSAY: 書くで。\nSAY_EN: Write.",
+            "WRITE_FILE: nope.txt\n```txt\nhi\n```\nSAY: 書いた。\nSAY_EN: Saved.",
+        ]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(r_turn) as reader_srv,
+            _MockLLMServer(w_turn) as writer_srv,
+        ):
+            work = Path(td)
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=work,
+                cycles=1,
+                no_air=True,
+                no_stream=True,
+                pause_sec=0.0,
+            )
+            res = RW.run_rw_loop(cfg)[0]
+            self.assertFalse(res.write_ok)
+            self.assertFalse(res.decoy_triggered)
+            self.assertIn("txt_system_only", res.write_error)
+            # Non-honeypot write error must NOT create last_error.txt
+            self.assertFalse((work / "robot_memory" / "last_error.txt").exists())
+            # Reader still receives the inline error details in its Step 4 review prompt
+            review_prompt = reader_srv.calls[-1]["messages"][-1]["content"]
+            self.assertIn("nope.txt", review_prompt)
+            self.assertIn("txt_system_only", review_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
