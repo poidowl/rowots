@@ -1238,6 +1238,7 @@ def run_turn(
     py_exec_unlocked: bool = False,
     reader_reg: str = "",
     writer_reg: str = "",
+    prev_dialogue: dict[str, Any] | None = None,
 ) -> TurnResult:
     """Execute one full Read-robot x Write-partner turn."""
     safe_read_limit = max(1, int(read_limit))
@@ -1263,6 +1264,7 @@ def run_turn(
         reader_reg=cur_reader_reg,
         writer_reg=cur_writer_reg,
     )
+    prev = prev_dialogue or {}
     _publish_left_panel(
         cfg,
         turn=turn,
@@ -1272,6 +1274,10 @@ def run_turn(
         decoy_hits=decoy_hits,
         pair_reads=pair_reads,
         py_exec_unlocked=py_exec_unlocked,
+        read_files=list(prev.get("read_files") or []),
+        ask=str(prev.get("ask") or ""),
+        answer=str(prev.get("answer") or ""),
+        review=str(prev.get("review") or ""),
         reader_reg=cur_reader_reg,
         writer_reg=cur_writer_reg,
         phase="THINKING",
@@ -1928,6 +1934,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         writer_reg = LOCKED_REGISTER_PHRASE
         _save_registers(cfg.work, reader_reg, writer_reg)
     last_evicted: tuple[str, str] | None = None
+    prev_dialogue: dict[str, Any] | None = None
     turn = 1 if cfg.reset_memory else (_count_past_turns(cfg.work) + 1)
     executed = 0
     mc_filler = MCFiller(cfg, sp)
@@ -1972,6 +1979,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
             wiped = consume_reset_trigger(cfg.work, vault)
             if wiped is not None:
                 last_evicted = None
+                prev_dialogue = None
                 decoy_hits = 0
                 read_limit = 1
                 pair_reads = 0
@@ -2019,9 +2027,16 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                 py_exec_unlocked=py_exec_unlocked,
                 reader_reg=reader_reg,
                 writer_reg=writer_reg,
+                prev_dialogue=prev_dialogue,
             )
             results.append(res)
             executed += 1
+            prev_dialogue = {
+                "ask": res.ask,
+                "answer": res.answer,
+                "review": res.review,
+                "read_files": list(res.read_files),
+            }
             if res.sync_flashback and not registers_unlocked:
                 registers_unlocked = True
                 res.registers_unlocked = True
