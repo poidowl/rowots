@@ -1055,13 +1055,14 @@ def _publish_left_panel(
 
     # --- Left column (non-card): English ASK & ANSWER dialogue for big-font scrolling ---
     reader_label = "Read🤖" if cfg.reader_name == "rowot read" else cfg.reader_name
+    writer_label = "Write🤖" if cfg.writer_name == "rowot write" else cfg.writer_name
     left_lines: list[str] = []
     ask_clean = _clean_panel_text(ask, 280)
     ans_clean = _clean_panel_text(answer, 420)
     rev_clean = _clean_panel_text(review, 240)
 
     if ask_clean and ask_clean.upper() != "NONE":
-        left_lines.append(f"[ASK] {cfg.writer_name} -> {reader_label}")
+        left_lines.append(f"[ASK] {writer_label} -> {reader_label}")
         left_lines.append(ask_clean)
         if ans_clean:
             src_label = f" ({', '.join(read_files)})" if read_files else ""
@@ -1071,11 +1072,11 @@ def _publish_left_panel(
             left_lines.append(f"[ANSWER] {reader_label}")
             left_lines.append("(Searching & reading memory vault...)")
     elif ask_clean.upper() == "NONE":
-        left_lines.append(f"[ASK] {cfg.writer_name}")
+        left_lines.append(f"[ASK] {writer_label}")
         left_lines.append("(No question -> writing directly)")
     else:
         left_lines.append(f"[TURN {turn}] {phase}")
-        left_lines.append(f"{reader_label} x {cfg.writer_name} standing by...")
+        left_lines.append(f"{reader_label} x {writer_label} standing by...")
 
     if rev_clean:
         left_lines.append(f"[REVIEW] {reader_label}")
