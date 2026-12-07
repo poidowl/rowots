@@ -586,9 +586,9 @@ class RWLoopIntegrationTests(unittest.TestCase):
                 write_file="logs/turn42.md",
                 write_ok=True,
                 evicted_file="old.txt",
-                ask="今のフォルダ状況どうなっとる？",
-                answer="直下1件とサブフォルダ3件やで！",
-                review="ちゃんと整理できとるやん。",
+                ask="How is the memory vault looking?",
+                answer="1 file at root and 3 in subfolders!",
+                review="Nice structure.",
                 phase="TURN DONE",
             )
             ev_path = work / "selfportrait" / "events.jsonl"
@@ -597,19 +597,20 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertEqual(events[0]["t"], "start")
             self.assertEqual(events[0]["fmt"], "coop")
             self.assertEqual(events[0]["left_style"], "big_scroll")
+            self.assertEqual(events[0]["label_ja"], "")
             card_texts = [e["text"] for e in events if e.get("t") == "line" and e.get("card") is True]
             left_texts = [e["text"] for e in events if e.get("t") == "line" and not e.get("card")]
-            # Centre column: Japanese game progress dashboard
-            self.assertTrue(any("TURN 42" in t and "ターン完了" in t for t in card_texts))
-            self.assertTrue(any("2冊読込解禁" in t for t in card_texts))
-            self.assertTrue(any("全閲覧OK" in t for t in card_texts))
-            self.assertTrue(any("計4件" in t and "memories:2" in t for t in card_texts))
-            self.assertTrue(any("走馬灯" in t and "old.txt" in t for t in card_texts))
-            # Left column: ASK, ANSWER, and REVIEW for big-font scrolling
+            # Centre column: English game progress dashboard
+            self.assertTrue(any("TURN 42" in t and "TURN DONE" in t for t in card_texts))
+            self.assertTrue(any("2-FILE UNLOCKED" in t for t in card_texts))
+            self.assertTrue(any("SUBDIR: ALL" in t for t in card_texts))
+            self.assertTrue(any("4 files" in t and "memories:2" in t for t in card_texts))
+            self.assertTrue(any("FLASHBACK" in t and "old.txt" in t for t in card_texts))
+            # Left column: English ASK, ANSWER, and REVIEW for big-font scrolling
             self.assertTrue(any(t.startswith("[ASK]") for t in left_texts))
-            self.assertTrue(any("今のフォルダ状況どうなっとる？" in t for t in left_texts))
+            self.assertTrue(any("How is the memory vault looking?" in t for t in left_texts))
             self.assertTrue(any(t.startswith("[ANSWER]") and "memories/m1.md" in t for t in left_texts))
-            self.assertTrue(any("直下1件とサブフォルダ3件やで！" in t for t in left_texts))
+            self.assertTrue(any("1 file at root and 3 in subfolders!" in t for t in left_texts))
             self.assertTrue(any(t.startswith("[REVIEW]") for t in left_texts))
 
     def test_gist_command_parsing_and_cloud_intervention(self) -> None:
