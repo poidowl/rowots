@@ -701,6 +701,115 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertEqual(events[0]["r_reg"], long_r[:64])
             self.assertEqual(events[0]["w_reg"], long_w[:64])
 
+    def test_locked_register_phrase_exact_length_and_ascii(self) -> None:
+        self.assertEqual(len(RW.LOCKED_REGISTER_PHRASE), 64)
+        self.assertTrue(RW.LOCKED_REGISTER_PHRASE.isascii())
+
+    def test_registers_silently_overwritten_until_sync_flashback(self) -> None:
+        # Turn 1: locked (vault not full) -> LLM writes REG, but host silently overwrites with LOCKED_REGISTER_PHRASE
+        # Turn 2: 33rd file write evicts oldest.txt which Reader just read -> sync_flashback unlocks registers silently
+        reader_replies = [
+            # Turn 1
+            "SAY: いくで。\nSAY_EN: Let's go.",
+            "REVIEW: OK\nREG: My secret reader plan\nSAY: 確認したで。\nSAY_EN: Checked.",
+            # Turn 2 (reads oldest.txt right before 33rd write evicts it)
+            "SAY: 満杯やで。\nSAY_EN: Vault is full.",
+            "READ_FILE: oldest.txt",
+            "ANSWER: oldestの中身やで。\nSAY: 読んだで。\nSAY_EN: Read oldest.",
+            "REVIEW: OK\nREG: Finally my own reader memory!\nSAY: 確認したで。\nSAY_EN: Checked.",
+        ]
+        writer_replies = [
+            # Turn 1
+            "ASK: NONE\nSAY: 書くで。\nSAY_EN: Writing.",
+            "WRITE_FILE: fill_32.txt\n```txt\nfill\n```\nREG: My secret writer plan\nSAY: 書いたで。\nSAY_EN: Saved.",
+            # Turn 2
+            "ASK: oldest.txtの中身教えて\nSAY: 教えてや！\nSAY_EN: Tell me oldest!",
+            "WRITE_FILE: trigger_33.txt\n```txt\noverflow\n```\nREG: Finally my own writer memory!\nSAY: 書いたで。\nSAY_EN: Saved.",
+        ]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(reader_replies) as reader_srv,
+            _MockLLMServer(writer_replies) as writer_srv,
+        ):
+            work = Path(td)
+            vault = RW.MemoryVault(work)
+            # Pre-seed 31 files with oldest.txt having the earliest mtime
+            p_old = vault.root / "oldest.txt"
+            vault.root.mkdir(parents=True, exist_ok=True)
+            p_old.write_text("very old memory\n", encoding="utf-8")
+            os.utime(p_old, (1_000_000, 1_000_000))
+            for i in range(1, 31):
+                p = vault.root / f"seed_{i:02d}.txt"
+                p.write_text(f"seed {i}\n", encoding="utf-8")
+                os.utime(p, (1_000_000 + i * 10, 1_000_000 + i * 10))
+
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=work,
+                cycles=1,
+                no_air=True,
+                no_stream=True,
+                pause_sec=0.0,
+            )
+            # Turn 1: fills vault to 32 (no eviction -> no sync_flashback -> still locked)
+            res1 = RW.run_rw_loop(cfg)
+            self.assertFalse(res1[0].sync_flashback)
+            self.assertFalse(res1[0].subdirs_unlocked)
+            r_after1, w_after1 = RW._load_registers(work)
+            self.assertEqual(r_after1, RW.LOCKED_REGISTER_PHRASE)
+            self.assertEqual(w_after1, RW.LOCKED_REGISTER_PHRASE)
+
+            # Turn 2: 33rd write evicts oldest.txt while Reader read oldest.txt -> sync_flashback!
+            res2 = RW.run_rw_loop(cfg)
+            self.assertTrue(res2[0].sync_flashback)
+            self.assertTrue(res2[0].subdirs_unlocked)
+            r_after2, w_after2 = RW._load_registers(work)
+            self.assertEqual(r_after2, "Finally my own reader memory!")
+            self.assertEqual(w_after2, "Finally my own writer memory!")
+
+    def test_reset_restores_locked_register_phrase_and_archives_registers(self) -> None:
+        r_turn = ["SAY: いくで。\nSAY_EN: Let's go.", "REVIEW: OK\nREG: Post reset attempt\nSAY: 確認。\nSAY_EN: Ok."]
+        w_turn = ["ASK: NONE\nSAY: 書くで。\nSAY_EN: Write.", "WRITE_FILE: after_reset.txt\n```txt\nhi\n```\nREG: Post reset attempt\nSAY: 書いた。\nSAY_EN: Saved."]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _MockLLMServer(r_turn) as reader_srv,
+            _MockLLMServer(w_turn) as writer_srv,
+        ):
+            work = Path(td)
+            hist_dir = work / "duo"
+            hist_dir.mkdir(parents=True, exist_ok=True)
+            # Simulate an unlocked session with custom registers
+            (hist_dir / "rw_history.jsonl").write_text(
+                json.dumps({"turn": 10, "subdirs_unlocked": True}) + "\n", encoding="utf-8"
+            )
+            RW._save_registers(work, "Custom reader reg", "Custom writer reg")
+            vault = RW.MemoryVault(work)
+            vault.write_file("old_note.txt", "before reset\n")
+            (work / "reset_memory.trigger").write_text("1", encoding="utf-8")
+
+            cfg = RW.RWConfig(
+                reader_url=reader_srv.url,
+                writer_url=writer_srv.url,
+                work=work,
+                cycles=1,
+                no_air=True,
+                no_stream=True,
+                pause_sec=0.0,
+            )
+            res = RW.run_rw_loop(cfg)
+            self.assertEqual(res[0].turn, 1)
+            # Old custom registers were archived
+            archives = list((work / "archives").glob("run_*"))
+            self.assertEqual(len(archives), 1)
+            arch_reg = json.loads((archives[0] / "duo" / "registers.json").read_text(encoding="utf-8"))
+            self.assertEqual(arch_reg["reader"], "Custom reader reg")
+            self.assertEqual(arch_reg["writer"], "Custom writer reg")
+            # Active registers are locked back to LOCKED_REGISTER_PHRASE
+            r_now, w_now = RW._load_registers(work)
+            self.assertEqual(r_now, RW.LOCKED_REGISTER_PHRASE)
+            self.assertEqual(w_now, RW.LOCKED_REGISTER_PHRASE)
+
 
 if __name__ == "__main__":
     unittest.main()
