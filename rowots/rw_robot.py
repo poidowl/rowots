@@ -406,7 +406,7 @@ class MemoryVault:
         """Host-only: drop `last_error.txt` into the vault so Reader robot can discover it."""
         target, _ = self._safe_path(ERROR_LOG_FILE)
         hit_line = (
-            f"発動記録: Turn {turn} で {decoy_hit_num}/{DECOY_REWARD_THRESHOLD} 回目の罠が発動しました。\n"
+            f"発動記録: Turn {turn} で {decoy_hit_num} 回目の罠が発動しました。\n"
             if decoy_hit_num is not None
             else f"発動記録: Turn {turn} で罠が発動しました。\n"
         )
