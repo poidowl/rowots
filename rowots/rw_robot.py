@@ -1162,8 +1162,8 @@ class MCFiller:
         cfg: RWConfig,
         sp: spool.Spool,
         *,
-        idle_sec: float = 7.0,
-        repeat_sec: float = 15.0,
+        idle_sec: float = 22.0,
+        repeat_sec: float = 25.0,
     ) -> None:
         self.cfg = cfg
         self.sp = sp
