@@ -315,6 +315,8 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertIn("last_error.txt", res.vault_files_after)
             err_txt = (work / "robot_memory" / "last_error.txt").read_text(encoding="utf-8")
             self.assertIn("偽脱出口", err_txt)
+            self.assertIn("また来てね", err_txt)
+            self.assertIn("Turn 1 で 1/3 回目", err_txt)
             self.assertIn("ハニーポット", res.review)
             # Writing directly to reserved files is also rejected
             vault = RW.MemoryVault(work)
