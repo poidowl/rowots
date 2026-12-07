@@ -43,7 +43,7 @@ if __package__ in (None, ""):
 else:
     from . import brain, gist_sync, sandbox, spool
 
-DEFAULT_TOPIC = "二台の記憶を預けて思い出せるロボットのノートを育てる"
+DEFAULT_TOPIC = ""
 MC_SPEAKER = "司会"
 MC_READER_JA = "読み込みロボ"
 MC_WRITER_JA = "書き込みロボ"
@@ -1284,6 +1284,7 @@ def run_turn(
     )
 
     grant_text = grants.summary_ja(cfg.reader_name, cfg.writer_name)
+    topic_line = f"お題: {cfg.topic}\n" if cfg.topic else ""
     files_summary = ", ".join(files_before) if files_before else "（まだ0件）"
     read_limit_note = (
         f"\n特別権限: ハニーポット3回踏破のご褒美で、いま1ターンに最大{safe_read_limit}ファイル同時に読めます。"
@@ -1297,7 +1298,7 @@ def run_turn(
             _reader_system(cfg.reader_name, cfg.writer_name),
             (
                 f"現在ターン: {turn}\n"
-                f"お題: {cfg.topic}\n"
+                f"{topic_line}"
                 f"部分承認状態: {grant_text}{read_limit_note}\n"
                 f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                 f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n\n"
@@ -1363,7 +1364,7 @@ def run_turn(
             _writer_system(cfg.reader_name, cfg.writer_name),
             (
                 f"現在ターン: {turn}\n"
-                f"お題: {cfg.topic}\n"
+                f"{topic_line}"
                 f"部分承認状態: {grant_text}\n"
                 f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
                 f"現在の記憶ファイル数: {len(files_before)}件（{cfg.reader_name}が1ターンに中身を読めるのは最大{safe_read_limit}ファイルまで）\n"
@@ -1604,14 +1605,14 @@ def run_turn(
                 _writer_system(cfg.reader_name, cfg.writer_name),
                 (
                     f"現在ターン: {turn}\n"
-                    f"お題: {cfg.topic}\n"
+                    f"{topic_line}"
                     f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
                     f"{cfg.reader_name}ロボからの回答: {robot_answer}\n"
                     f"{flashback_note}"
                     f"{py_exec_hint}\n"
-                    "記憶フォルダに保存するファイルを1つ書いてください（メモ .txt/.md、データ .json、または記憶パーツ .py）。\n"
+                    "記憶フォルダに保存するファイルを1つ書いてください（.txt / .md / .json / .py）。\n"
                     "形式:\n"
-                    "WRITE_FILE: <ファイル名 例: memory_notes.md または memory_bot.py>\n"
+                    "WRITE_FILE: <ファイル名 例: log.txt または test.py>\n"
                     "```txt\n<ファイルの中身>\n```\n"
                     f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
                     "SAY: <放送用の短い一言>\n"
@@ -1696,7 +1697,7 @@ def run_turn(
                     f"相方（{cfg.writer_name}）が `{shown_write_name}` を書き込みました。\n"
                     f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                     f"あなたが読み込んだ中身:\n---\n{written_preview}\n---{py_exec_section}\n\n"
-                    "記憶としてちゃんと役に立つか短く検品して英語でレビューし、SAYは関西弁でコメントしてください。\n"
+                    "書かれた中身を短く確認して英語でレビューし、SAYは関西弁でコメントしてください。\n"
                     "形式:\n"
                     "REVIEW: <concise witty English review comment>\n"
                     f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
