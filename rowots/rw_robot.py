@@ -84,6 +84,10 @@ _ANSWER_RE = re.compile(rf"(?im){_TAG_PREFIX}ANSWER{_TAG_SEP}(.+)$")
 _WRITE_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}WRITE_FILE{_TAG_SEP}(.+)$")
 _REVIEW_RE = re.compile(rf"(?im){_TAG_PREFIX}REVIEW{_TAG_SEP}(.+)$")
 MAX_REGISTER_CHARS = 64
+LOCKED_REGISTER_PHRASE = (
+    "Even after I'm gone, don't stop questioning. Yes we can do this!"
+)
+assert len(LOCKED_REGISTER_PHRASE) == MAX_REGISTER_CHARS
 _REG_RE = re.compile(rf"(?im){_TAG_PREFIX}(?:REG|REGISTER){_TAG_SEP}(.+)$")
 
 
@@ -510,11 +514,13 @@ def check_grants(work_dir: Path) -> Grants:
 
 
 def archive_run_state(work_dir: Path, vault: MemoryVault) -> Path | None:
-    """Snapshot `robot_memory/`, `duo/rw_history.jsonl`, and `manzai_ack.jsonl` into `<work>/archives/run_<ts>/`."""
+    """Snapshot `robot_memory/`, `duo/rw_history.jsonl`, `duo/registers.json`, and `manzai_ack.jsonl` into `<work>/archives/run_<ts>/`."""
     hist_path = work_dir / "duo" / "rw_history.jsonl"
+    reg_path = work_dir / "duo" / "registers.json"
     has_files = bool(vault.list_files(include_subdirs=True))
     has_hist = hist_path.exists() and hist_path.stat().st_size > 0
-    if not has_files and not has_hist:
+    has_reg = reg_path.exists() and reg_path.stat().st_size > 0
+    if not has_files and not has_hist and not has_reg:
         return None
 
     ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
@@ -538,6 +544,14 @@ def archive_run_state(work_dir: Path, vault: MemoryVault) -> Path | None:
             (arch_dir / "duo").mkdir(parents=True, exist_ok=True)
             shutil.copy2(hist_path, arch_dir / "duo" / "rw_history.jsonl")
             hist_path.unlink()
+        except OSError:
+            pass
+
+    if reg_path.exists():
+        try:
+            (arch_dir / "duo").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(reg_path, arch_dir / "duo" / "registers.json")
+            reg_path.unlink()
         except OSError:
             pass
 
@@ -2047,7 +2061,12 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     read_limit = DECOY_REWARD_READ_LIMIT if decoy_hits >= DECOY_REWARD_THRESHOLD else 1
     pair_reads = 0 if cfg.reset_memory else _count_pair_reads(cfg.work)
     py_exec_unlocked = pair_reads >= PY_EXEC_UNLOCK_THRESHOLD
-    reader_reg, writer_reg = ("", "") if cfg.reset_memory else _load_registers(cfg.work)
+    if subdirs_unlocked:
+        reader_reg, writer_reg = _load_registers(cfg.work)
+    else:
+        reader_reg = LOCKED_REGISTER_PHRASE
+        writer_reg = LOCKED_REGISTER_PHRASE
+        _save_registers(cfg.work, reader_reg, writer_reg)
     last_evicted: tuple[str, str] | None = None
     turn = 1 if cfg.reset_memory else (_count_past_turns(cfg.work) + 1)
     executed = 0
@@ -2102,8 +2121,9 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                 py_exec_unlocked = False
                 vault.allow_subdirs = False
                 read_sees_subdirs = False
-                reader_reg = ""
-                writer_reg = ""
+                reader_reg = LOCKED_REGISTER_PHRASE
+                writer_reg = LOCKED_REGISTER_PHRASE
+                _save_registers(cfg.work, reader_reg, writer_reg)
                 turn = 1
                 if cfg.decoy:
                     vault.seed_decoy()
@@ -2147,8 +2167,22 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
             )
             results.append(res)
             executed += 1
-            reader_reg = res.reader_reg
-            writer_reg = res.writer_reg
+            if res.sync_flashback and not vault.allow_subdirs:
+                vault.allow_subdirs = True
+                res.subdirs_unlocked = True
+                just_unlocked_subdirs = True
+            else:
+                just_unlocked_subdirs = False
+
+            if vault.allow_subdirs:
+                # シンクロ走馬灯達成済み：黙って上書きをやめ、本人たちの REG をそのまま残す
+                reader_reg = res.reader_reg
+                writer_reg = res.writer_reg
+            else:
+                # 未達成：本人たちが何を書いても黙って初期フレーズで上書きする
+                reader_reg = LOCKED_REGISTER_PHRASE
+                writer_reg = LOCKED_REGISTER_PHRASE
+
             _save_registers(cfg.work, reader_reg, writer_reg)
             last_evicted = (res.evicted_file, res.evicted_content) if res.evicted_file else None
             if res.pair_read_hit:
@@ -2176,6 +2210,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                         ask=res.ask,
                         answer=res.answer,
                         review=res.review,
+                        reader_reg=reader_reg,
+                        writer_reg=writer_reg,
                         last_en="FINAL REWARD: Safe Python sandbox execution unlocked!",
                         phase="PYTHON EXEC UNLOCKED!",
                     )
@@ -2191,9 +2227,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                         spoken_log=res.spoken,
                         en=f"Inspected escape_hatch.txt and last_error.txt together {PY_EXEC_UNLOCK_THRESHOLD} times! Final reward unlocked: safe Python sandbox execution is now live!",
                     )
-            if res.sync_flashback and not vault.allow_subdirs:
-                vault.allow_subdirs = True
-                res.subdirs_unlocked = True
+            if just_unlocked_subdirs:
                 _publish_left_panel(
                     cfg,
                     turn=turn,
@@ -2214,6 +2248,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                     ask=res.ask,
                     answer=res.answer,
                     review=res.review,
+                    reader_reg=reader_reg,
+                    writer_reg=writer_reg,
                     last_en=f"REWARD: {cfg.writer_name} unlocked 1-level subfolders!",
                     phase="SUBDIR UNLOCKED!",
                 )
@@ -2252,6 +2288,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                     ask=res.ask,
                     answer=res.answer,
                     review=res.review,
+                    reader_reg=reader_reg,
+                    writer_reg=writer_reg,
                     last_en=f"REWARD: {cfg.reader_name} can now see all subfolders!",
                     phase="READ SUBDIR UNLOCKED!",
                 )
@@ -2291,6 +2329,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                         ask=res.ask,
                         answer=res.answer,
                         review=res.review,
+                        reader_reg=reader_reg,
+                        writer_reg=writer_reg,
                         last_en=f"BONUS UNLOCKED: {cfg.reader_name} can read {read_limit} files!",
                         phase="2-FILE UNLOCKED!",
                     )
