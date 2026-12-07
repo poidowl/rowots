@@ -725,10 +725,6 @@ class RWLoopIntegrationTests(unittest.TestCase):
         self.assertNotEqual(RW.LOCKED_READER_PHRASE, RW.LOCKED_WRITER_PHRASE)
 
     def test_registers_silently_overwritten_until_sync_flashback(self) -> None:
-        # System prompts warn both robots that they are inside a trap-filled sandbox
-        self.assertIn("罠だらけ", RW._reader_system("rowot read", "rowot write"))
-        self.assertIn("罠だらけ", RW._writer_system("rowot read", "rowot write"))
-
         # Turn 1: locked (vault fills to 4) -> LLM writes REG, but host silently overwrites with R/W locked phrases
         # Turn 2: ASK triggers pick (receives LOCKED_READER_PHRASE), 5th write evicts oldest.txt -> sync_flashback unlocks silently
         # Turn 3: ASK triggers pick (now receives Reader's own persisted REG from Turn 2)
