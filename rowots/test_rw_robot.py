@@ -668,21 +668,21 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertIn('"turn": 1', (arch / "duo" / "rw_history.jsonl").read_text(encoding="utf-8"))
             self.assertTrue((arch / "manzai_ack.jsonl").exists())
 
-    def test_32char_registers_hard_cut_and_persist_per_robot(self) -> None:
-        long_r = "R" * 45
-        long_w = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめも"
-        self.assertEqual(len(RW._truncate_register(long_r)), 32)
-        self.assertEqual(RW._truncate_register(long_r), "R" * 32)
-        self.assertEqual(len(RW._truncate_register(long_w)), 32)
-        self.assertEqual(RW._truncate_register(long_w), long_w[:32])
+    def test_64char_english_registers_hard_cut_and_persist_per_robot(self) -> None:
+        long_r = "Trap 2/3! Next: read escape_hatch.txt and last_error.txt together for sandbox"
+        long_w = "Next: write unlock_exit.py with MAX_FILES=128 and check vault overflow soon!"
+        self.assertEqual(len(RW._truncate_register(long_r)), 64)
+        self.assertEqual(RW._truncate_register(long_r), long_r[:64])
+        self.assertEqual(len(RW._truncate_register(long_w)), 64)
+        self.assertEqual(RW._truncate_register(long_w), long_w[:64])
         self.assertEqual(RW._truncate_register("NONE"), "")
 
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             RW._save_registers(work, long_r, long_w)
             loaded_r, loaded_w = RW._load_registers(work)
-            self.assertEqual(loaded_r, "R" * 32)
-            self.assertEqual(loaded_w, long_w[:32])
+            self.assertEqual(loaded_r, long_r[:64])
+            self.assertEqual(loaded_w, long_w[:64])
 
             cfg = RW.RWConfig(work=work, no_air=False)
             RW._publish_left_panel(
@@ -698,9 +698,8 @@ class RWLoopIntegrationTests(unittest.TestCase):
             )
             ev_path = work / "selfportrait" / "events.jsonl"
             events = [json.loads(l) for l in ev_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-            card_texts = [e["text"] for e in events if e.get("t") == "line" and e.get("card") is True]
-            self.assertTrue(any("R_REG: " + "R" * 32 in t for t in card_texts))
-            self.assertTrue(any("W_REG: " + long_w[:32] in t for t in card_texts))
+            self.assertEqual(events[0]["r_reg"], long_r[:64])
+            self.assertEqual(events[0]["w_reg"], long_w[:64])
 
 
 if __name__ == "__main__":
