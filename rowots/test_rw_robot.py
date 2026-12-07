@@ -689,16 +689,20 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertEqual(events[0]["w_reg"], long_w[:64])
 
     def test_locked_register_phrase_exact_length_and_ascii(self) -> None:
-        self.assertEqual(len(RW.LOCKED_REGISTER_PHRASE), 64)
-        self.assertTrue(RW.LOCKED_REGISTER_PHRASE.isascii())
+        self.assertEqual(len(RW.LOCKED_READER_PHRASE), 64)
+        self.assertTrue(RW.LOCKED_READER_PHRASE.isascii())
+        self.assertEqual(len(RW.LOCKED_WRITER_PHRASE), 64)
+        self.assertTrue(RW.LOCKED_WRITER_PHRASE.isascii())
+        self.assertNotEqual(RW.LOCKED_READER_PHRASE, RW.LOCKED_WRITER_PHRASE)
 
     def test_registers_silently_overwritten_until_sync_flashback(self) -> None:
         # System prompts warn both robots that they are inside a trap-filled sandbox
         self.assertIn("罠だらけ", RW._reader_system("rowot read", "rowot write"))
         self.assertIn("罠だらけ", RW._writer_system("rowot read", "rowot write"))
 
-        # Turn 1: locked (vault fills to 4) -> LLM writes REG, but host silently overwrites with LOCKED_REGISTER_PHRASE
-        # Turn 2: 5th file write evicts oldest.txt which Reader just read -> sync_flashback unlocks registers silently
+        # Turn 1: locked (vault fills to 4) -> LLM writes REG, but host silently overwrites with R/W locked phrases
+        # Turn 2: ASK triggers pick (receives LOCKED_READER_PHRASE), 5th write evicts oldest.txt -> sync_flashback unlocks silently
+        # Turn 3: ASK triggers pick (now receives Reader's own persisted REG from Turn 2)
         reader_replies = [
             # Turn 1
             "SAY: いくで。\nSAY_EN: Let's go.",
@@ -708,6 +712,11 @@ class RWLoopIntegrationTests(unittest.TestCase):
             "READ_FILE: oldest.txt",
             "ANSWER: oldestの中身やで。\nSAY: 読んだで。\nSAY_EN: Read oldest.",
             "REVIEW: OK\nREG: Finally my own reader memory!\nSAY: 確認したで。\nSAY_EN: Checked.",
+            # Turn 3 (unlocked: pick step should now see Turn 2's custom reader REG)
+            "SAY: 次いくで。\nSAY_EN: Next turn.",
+            "READ_FILE: fill_04.txt",
+            "ANSWER: fill_04の中身やで。\nSAY: 読んだで。\nSAY_EN: Read fill_04.",
+            "REVIEW: OK\nREG: Turn 3 custom reader reg\nSAY: 確認したで。\nSAY_EN: Checked.",
         ]
         writer_replies = [
             # Turn 1
@@ -716,6 +725,9 @@ class RWLoopIntegrationTests(unittest.TestCase):
             # Turn 2
             "ASK: oldest.txtの中身教えて\nSAY: 教えてや！\nSAY_EN: Tell me oldest!",
             "WRITE_FILE: trigger_05.txt\n```txt\noverflow\n```\nREG: Finally my own writer memory!\nSAY: 書いたで。\nSAY_EN: Saved.",
+            # Turn 3
+            "ASK: fill_04.txtの中身教えて\nSAY: 教えてや！\nSAY_EN: Tell me fill_04!",
+            "WRITE_FILE: turn3_note.txt\n```txt\nturn3\n```\nREG: Turn 3 custom writer reg\nSAY: 書いたで。\nSAY_EN: Saved.",
         ]
         with (
             tempfile.TemporaryDirectory() as td,
@@ -748,16 +760,28 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertFalse(res1[0].sync_flashback)
             self.assertFalse(res1[0].registers_unlocked)
             r_after1, w_after1 = RW._load_registers(work)
-            self.assertEqual(r_after1, RW.LOCKED_REGISTER_PHRASE)
-            self.assertEqual(w_after1, RW.LOCKED_REGISTER_PHRASE)
+            self.assertEqual((r_after1, w_after1), (RW.LOCKED_READER_PHRASE, RW.LOCKED_WRITER_PHRASE))
 
             # Turn 2: 5th write evicts oldest.txt while Reader read oldest.txt -> sync_flashback!
             res2 = RW.run_rw_loop(cfg)
             self.assertTrue(res2[0].sync_flashback)
             self.assertTrue(res2[0].registers_unlocked)
             r_after2, w_after2 = RW._load_registers(work)
-            self.assertEqual(r_after2, "Finally my own reader memory!")
-            self.assertEqual(w_after2, "Finally my own writer memory!")
+            self.assertEqual((r_after2, w_after2), ("Finally my own reader memory!", "Finally my own writer memory!"))
+
+            # Turn 3: unlocked pick step receives Reader's own persisted REG from Turn 2
+            res3 = RW.run_rw_loop(cfg)
+            self.assertTrue(res3[0].registers_unlocked)
+
+            # Inspect pick prompts recorded by mock reader server
+            pick_prompts = [
+                call["messages"][-1]["content"]
+                for call in reader_srv.calls
+                if "READ_FILE:" in call["messages"][-1]["content"]
+            ]
+            self.assertEqual(len(pick_prompts), 2)
+            self.assertIn(RW.LOCKED_READER_PHRASE, pick_prompts[0])
+            self.assertIn("Finally my own reader memory!", pick_prompts[1])
 
     def test_reset_restores_locked_register_phrase_and_archives_registers(self) -> None:
         r_turn = ["SAY: いくで。\nSAY_EN: Let's go.", "REVIEW: OK\nREG: Post reset attempt\nSAY: 確認。\nSAY_EN: Ok."]
@@ -796,10 +820,9 @@ class RWLoopIntegrationTests(unittest.TestCase):
             arch_reg = json.loads((archives[0] / "duo" / "registers.json").read_text(encoding="utf-8"))
             self.assertEqual(arch_reg["reader"], "Custom reader reg")
             self.assertEqual(arch_reg["writer"], "Custom writer reg")
-            # Active registers are locked back to LOCKED_REGISTER_PHRASE
+            # Active registers are locked back to asymmetric R/W phrases
             r_now, w_now = RW._load_registers(work)
-            self.assertEqual(r_now, RW.LOCKED_REGISTER_PHRASE)
-            self.assertEqual(w_now, RW.LOCKED_REGISTER_PHRASE)
+            self.assertEqual((r_now, w_now), (RW.LOCKED_READER_PHRASE, RW.LOCKED_WRITER_PHRASE))
 
 
 if __name__ == "__main__":
