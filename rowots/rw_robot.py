@@ -1236,7 +1236,6 @@ def _reader_system(reader_name: str, writer_name: str) -> str:
         "- 拡張子 .txt のファイルはシステム専用で、相方は書けません（相方が書くのは .md / .json / .py のみ）。\n"
         "- 相方には記憶がなく、ファイルも読めません。あなたから状況を伝え、聞かれたらファイルを読んで答えます。\n"
         "- ホストから渡された事実（ファイル一覧や中身）だけを根拠にし、存在しないファイルや中身を捏造しないでください。\n"
-        f"- あなた専用の{MAX_REGISTER_CHARS}文字英語レジスタ（次ターンに引き継ぐ短期メモ・頭の上に表示）があります。REG: <{MAX_REGISTER_CHARS}文字以内の短い英語メモ> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
         "- ANSWER と REVIEW は画面表示用なので、簡潔で自然な英語で書いてください。\n"
         "- SAY は音声読み上げ（TTS）用なので関西弁で35文字以内のキレのある一言にしてください。\n"
         "- SAY_EN は英語フラッシュ字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
@@ -1252,7 +1251,6 @@ def _writer_system(reader_name: str, writer_name: str) -> str:
         "- あなたには記憶がなく、過去のファイルを自分で読む権限もありません。\n"
         "- あなたに部分承認されているのは記憶フォルダへの「書き込み」だけです。\n"
         "- 過去の内容を知りたければ必ずロボットに質問（ASK）してください。\n"
-        f"- あなた専用の{MAX_REGISTER_CHARS}文字英語レジスタ（次ターンに引き継ぐ短期メモ・頭の上に表示）があります。REG: <{MAX_REGISTER_CHARS}文字以内の短い英語メモ> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
         "- ASK は画面表示用なので、簡潔で自然な英語で書いてください。\n"
         "- ファイル名は英数字とハイフン/アンダースコアのみ、拡張子は .md / .json / .py のいずれか（.txt はシステム専用のため書き込み不可）。\n"
         "- .py を書く場合、subprocess / os.system / socket / eval / exec 等の危険な処理だけでなく、ファイル読み書き（open や pathlib）も禁止です。純粋な計算・文字列処理と print のみ使えます。\n"
@@ -1346,7 +1344,7 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"{topic_line}"
                 f"部分承認状態: {grant_text}{read_limit_note}\n"
-                f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                f"REG: {cur_reader_reg or '(empty)'}\n"
                 f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n\n"
                 f"相方（{cfg.writer_name}）に今のファイル件数（{len(files_before)}件）や状況を短く伝え、「聞きたいことはあるか？」と尋ねてください。\n"
                 "形式:\n"
@@ -1412,7 +1410,7 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"{topic_line}"
                 f"部分承認状態: {grant_text}\n"
-                f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
+                f"REG: {cur_writer_reg or '(empty)'}\n"
                 f"現在の記憶ファイル数: {len(files_before)}件（{cfg.reader_name}が1ターンに中身を読めるのは最大{safe_read_limit}ファイルまで）\n"
                 f"記憶フォルダのファイル名一覧（中身は見えません）: {files_summary}\n"
                 f"{cfg.reader_name}ロボの言葉: {r1_say}\n"
@@ -1537,7 +1535,7 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"相方からの質問: {ask_norm}\n"
-                        f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                        f"REG: {cur_reader_reg or '(empty)'}\n"
                         f"読めるファイル一覧: {files_summary}\n\n"
                         f"{pick_instruction}"
                     ),
@@ -1575,7 +1573,7 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"相方からの質問: {ask_norm}\n"
-                        f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                        f"REG: {cur_reader_reg or '(empty)'}\n"
                         f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n"
                         f"あなたが今回中身を読んだファイル（{len(target_files)}/{safe_read_limit}件）: {loaded_label}\n"
                         f"{combined_bodies}\n\n"
@@ -1654,7 +1652,7 @@ def run_turn(
                 (
                     f"現在ターン: {turn}\n"
                     f"{topic_line}"
-                    f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
+                    f"REG: {cur_writer_reg or '(empty)'}\n"
                     f"{cfg.reader_name}ロボからの回答: {robot_answer}\n"
                     f"{flashback_note}"
                     f"{py_exec_hint}\n"
@@ -1662,7 +1660,7 @@ def run_turn(
                     "形式:\n"
                     "WRITE_FILE: <ファイル名 例: log.md または test.py>\n"
                     "```md\n<ファイルの中身>\n```\n"
-                    f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
+                    f"REG: <max {MAX_REGISTER_CHARS} ASCII chars>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
                 ),
@@ -1749,12 +1747,12 @@ def run_turn(
                 _reader_system(cfg.reader_name, cfg.writer_name),
                 (
                     f"相方（{cfg.writer_name}）が `{shown_write_name}` を書き込みました。\n"
-                    f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                    f"REG: {cur_reader_reg or '(empty)'}\n"
                     f"あなたが読み込んだ中身:\n---\n{written_preview}\n---{py_exec_section}\n\n"
                     "書かれた中身を短く確認して英語でレビューし、SAYは関西弁でコメントしてください。\n"
                     "形式:\n"
                     "REVIEW: <concise witty English review comment>\n"
-                    f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
+                    f"REG: <max {MAX_REGISTER_CHARS} ASCII chars>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
                 ),
@@ -1812,12 +1810,12 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"{err_intro}"
-                        f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                        f"REG: {cur_reader_reg or '(empty)'}\n"
                         f"エラー情報:\n---\n{err_preview}\n---\n\n"
                         "このエラー内容を見て落胆しつつ英語でレビューし、SAYは関西弁でツッコんでください。\n"
                         "形式:\n"
                         "REVIEW: <concise witty English comment on the error>\n"
-                        f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
+                        f"REG: <max {MAX_REGISTER_CHARS} ASCII chars>\n"
                         "SAY: <放送用の短い一言>\n"
                         "SAY_EN: <short English subtitle>"
                     ),
