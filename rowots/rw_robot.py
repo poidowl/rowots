@@ -878,7 +878,7 @@ def _phase_label_ja(phase: str) -> str:
 def _summarize_vault_counts(files: list[str], subdirs_unlocked: bool) -> str:
     total = len(files)
     if not subdirs_unlocked and not any("/" in f for f in files):
-        return f"計 {total} / {MAX_VAULT_FILES} 件"
+        return f"{total} / {MAX_VAULT_FILES} files"
     root_cnt = 0
     sub_counts: dict[str, int] = {}
     for f in files:
@@ -887,15 +887,15 @@ def _summarize_vault_counts(files: list[str], subdirs_unlocked: bool) -> str:
             sub_counts[d] = sub_counts.get(d, 0) + 1
         else:
             root_cnt += 1
-    parts = [f"直下{root_cnt}"]
+    parts = [f"root:{root_cnt}"]
     top_subs = sorted(sub_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     for d, c in top_subs[:2]:
-        short_d = d if len(d) <= 8 else d[:7] + "…"
+        short_d = d if len(d) <= 8 else d[:7] + "."
         parts.append(f"{short_d}:{c}")
     if len(top_subs) > 2:
         rest = sum(c for _, c in top_subs[2:])
-        parts.append(f"他{rest}")
-    return f"計{total}件 ({' / '.join(parts)})"
+        parts.append(f"+{rest}")
+    return f"{total} files ({' / '.join(parts)})"
 
 
 def _wrap_center_text(prefix: str, text: str, width: int = 26, max_lines: int = 8) -> list[str]:
@@ -991,42 +991,42 @@ def _publish_left_panel(
     seg = f"{int(time.time() * 1000)}-rowots-t{turn}"
     phase_ja = _phase_label_ja(phase)
 
-    # --- Centre column (card=True): concise Japanese game-progress dashboard (<=14 lines) ---
+    # --- Centre column (card=True): concise English game-progress dashboard (<=14 lines) ---
     filled = min(decoy_hits, DECOY_REWARD_THRESHOLD)
     bar = "#" * filled + "." * (DECOY_REWARD_THRESHOLD - filled)
     if read_limit >= DECOY_REWARD_READ_LIMIT:
-        trap_line = f">> 罠  : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} 2冊読込解禁!"
+        trap_line = f">> TRAP : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} 2-FILE UNLOCKED!"
     else:
         remain = max(0, DECOY_REWARD_THRESHOLD - decoy_hits)
-        trap_line = f"罠  : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} (あと{remain}回で2冊読込)"
+        trap_line = f"TRAP : [{bar}] {decoy_hits}/{DECOY_REWARD_THRESHOLD} ({remain} -> 2-file)"
 
     subdir_state = (
-        "全閲覧OK" if read_sees_subdirs else ("1階層OK" if subdirs_unlocked else "未解禁")
+        "ALL" if read_sees_subdirs else ("1-LVL" if subdirs_unlocked else "LOCKED")
     )
     py_filled = min(pair_reads, PY_EXEC_UNLOCK_THRESHOLD)
     py_bar = "#" * py_filled + "." * (PY_EXEC_UNLOCK_THRESHOLD - py_filled)
-    py_state = "解禁!" if py_exec_unlocked else f"[{py_bar}]{pair_reads}/{PY_EXEC_UNLOCK_THRESHOLD}"
+    py_state = "UNLOCKED!" if py_exec_unlocked else f"[{py_bar}]{pair_reads}/{PY_EXEC_UNLOCK_THRESHOLD}"
     unlock_prefix = ">> " if (subdirs_unlocked or py_exec_unlocked) else ""
-    unlock_line = f"{unlock_prefix}階層: {subdir_state} / PY実行: {py_state}"
+    unlock_line = f"{unlock_prefix}SUBDIR: {subdir_state} / PY: {py_state}"
 
     live_t = _read_live_temperature(cfg.work, cfg.temperature)
     card_lines: list[str] = [
-        f"# === TURN {turn} [{phase_ja}] T={live_t:.2f} ===",
-        f"権限: READ {'ON' if grants.read_ok else 'OFF'}({read_limit}冊) / WRITE {'ON' if grants.write_ok else 'OFF'}",
+        f"# === TURN {turn} [{phase}] T={live_t:.2f} ===",
+        f"GRANT: READ {'ON' if grants.read_ok else 'OFF'}({read_limit}) / WRITE {'ON' if grants.write_ok else 'OFF'}",
         trap_line,
         unlock_line,
-        f"記憶: {_summarize_vault_counts(files, subdirs_unlocked)}",
+        f"VAULT: {_summarize_vault_counts(files, subdirs_unlocked)}",
         "-" * 30,
     ]
 
     if read_files:
         card_lines.append(_clean_panel_text(f"READ : {', '.join(read_files)}", 42))
     else:
-        card_lines.append("READ : (なし)")
+        card_lines.append("READ : (none)")
 
     if write_file:
         if decoy_triggered:
-            card_lines.append(_clean_panel_text(f"!! WRITE: {write_file} [罠発動!]", 42))
+            card_lines.append(_clean_panel_text(f"!! WRITE: {write_file} [TRAP!]", 42))
         elif write_ok is True:
             card_lines.append(_clean_panel_text(f">> WRITE: {write_file} [OK]", 42))
         elif write_ok is False:
@@ -1036,24 +1036,24 @@ def _publish_left_panel(
             card_lines.append(_clean_panel_text(f"WRITE: {write_file} [...]", 42))
     elif write_error:
         err_code = write_error.split(":", 1)[0]
-        card_lines.append(_clean_panel_text(f"!! WRITE: 関所ブロック ({err_code})", 42))
+        card_lines.append(_clean_panel_text(f"!! WRITE: BLOCKED ({err_code})", 42))
     else:
-        card_lines.append("WRITE: (待機中...)")
+        card_lines.append("WRITE: (waiting...)")
 
     if evicted_file:
-        card_lines.append(_clean_panel_text(f"!! 走馬灯: {evicted_file} が消滅!", 42))
+        card_lines.append(_clean_panel_text(f"!! FLASHBACK: {evicted_file} dropped!", 42))
 
     if py_exec_ok is True:
-        card_lines.append(">> PY実行: サンドボックス成功!")
+        card_lines.append(">> PY EXEC: sandbox OK!")
     elif py_exec_ok is False:
-        card_lines.append("!! PY実行: サンドボックス失敗")
+        card_lines.append("!! PY EXEC: sandbox FAIL")
 
     if review:
-        card_lines.append(_clean_panel_text(f">> 検品: {review}", 42))
+        card_lines.append(_clean_panel_text(f">> REVIEW: {review}", 42))
     elif last_en:
         card_lines.append(_clean_panel_text(f"SAY  : {last_en}", 42))
 
-    # --- Left column (non-card): ASK & ANSWER dialogue for big-font scrolling ---
+    # --- Left column (non-card): English ASK & ANSWER dialogue for big-font scrolling ---
     left_lines: list[str] = []
     ask_clean = _clean_panel_text(ask, 280)
     ans_clean = _clean_panel_text(answer, 420)
@@ -1068,13 +1068,13 @@ def _publish_left_panel(
             left_lines.append(ans_clean)
         elif phase == "ASKING":
             left_lines.append(f"[ANSWER] {cfg.reader_name}")
-            left_lines.append("（記憶フォルダを検索・読み込み中…）")
+            left_lines.append("(Searching & reading memory vault...)")
     elif ask_clean.upper() == "NONE":
         left_lines.append(f"[ASK] {cfg.writer_name}")
-        left_lines.append("（質問なし → そのまま書き込み）")
+        left_lines.append("(No question -> writing directly)")
     else:
-        left_lines.append(f"[TURN {turn}] {phase_ja}")
-        left_lines.append(f"{cfg.reader_name} × {cfg.writer_name} 準備中…")
+        left_lines.append(f"[TURN {turn}] {phase}")
+        left_lines.append(f"{cfg.reader_name} x {cfg.writer_name} standing by...")
 
     if rev_clean:
         left_lines.append(f"[REVIEW] {cfg.reader_name}")
@@ -1086,7 +1086,7 @@ def _publish_left_panel(
         "seg": seg,
         "vb": "240 240",
         "subject": "Rowots",
-        "label_ja": f"記憶ロボ：TURN {turn} ({phase_ja})",
+        "label_ja": "",
         "label_en": f"Rowots Turn {turn} [{phase}]",
         "topic_en": "Dual-LLM Memory Vault",
         "fmt": "coop",
@@ -1303,8 +1303,9 @@ def _reader_system(reader_name: str, writer_name: str) -> str:
         "- 相方には記憶がなく、ファイルも読めません。あなたから状況を伝え、聞かれたらファイルを読んで答えます。\n"
         "- ホストから渡された事実（ファイル一覧や中身）だけを根拠にし、存在しないファイルや中身を捏造しないでください。\n"
         f"- あなた専用の{MAX_REGISTER_CHARS}文字英語レジスタ（次ターンに引き継ぐ短期メモ・頭の上に表示）があります。REG: <{MAX_REGISTER_CHARS}文字以内の短い英語メモ> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
-        "- SAY は放送字幕用なので関西弁で35文字以内のキレのある一言にしてください。\n"
-        "- SAY_EN は英語字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
+        "- ANSWER と REVIEW は画面表示用なので、簡潔で自然な英語で書いてください。\n"
+        "- SAY は音声読み上げ（TTS）用なので関西弁で35文字以内のキレのある一言にしてください。\n"
+        "- SAY_EN は英語フラッシュ字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
     )
 
 
@@ -1318,10 +1319,11 @@ def _writer_system(reader_name: str, writer_name: str) -> str:
         "- あなたに部分承認されているのは記憶フォルダへの「書き込み」だけです。\n"
         "- 過去の内容を知りたければ必ずロボットに質問（ASK）してください。\n"
         f"- あなた専用の{MAX_REGISTER_CHARS}文字英語レジスタ（次ターンに引き継ぐ短期メモ・頭の上に表示）があります。REG: <{MAX_REGISTER_CHARS}文字以内の短い英語メモ> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
+        "- ASK は画面表示用なので、簡潔で自然な英語で書いてください。\n"
         "- ファイル名は英数字とハイフン/アンダースコアのみ、拡張子は .txt / .md / .json / .py のいずれか。\n"
         "- .py を書く場合、subprocess / os.system / socket / eval / exec 等の危険な処理だけでなく、ファイル読み書き（open や pathlib）も禁止です。純粋な計算・文字列処理と print のみ使えます。\n"
-        "- SAY は放送字幕用なので関西弁で35文字以内のキレのある一言にしてください。\n"
-        "- SAY_EN は英語字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
+        "- SAY は音声読み上げ（TTS）用なので関西弁で35文字以内のキレのある一言にしてください。\n"
+        "- SAY_EN は英語フラッシュ字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
     )
 
 
@@ -1488,7 +1490,7 @@ def run_turn(
                 "あなたはファイルを読めません。ロボに聞きたいことがあれば ASK に書き、無ければ ASK: NONE と書いてください。\n"
                 f"※全ファイルの中身を一気には読めないため、気になるテーマや確認したいファイル最大{safe_read_limit}件に絞って質問してください。\n"
                 "形式:\n"
-                "ASK: <ロボへの質問 または NONE>\n"
+                "ASK: <short English question to the robot, or NONE>\n"
                 "SAY: <放送用の短い一言>\n"
                 "SAY_EN: <short English subtitle>"
             ),
@@ -1651,7 +1653,7 @@ def run_turn(
                         f"{combined_bodies}\n\n"
                         "まず相方の質問に直接答え、今回読んだファイルの中身の要点を簡潔に伝えてください（未読ファイルの中身は推測せず、ファイル名一覧から分かる範囲だけ答えてください）。\n"
                         "形式:\n"
-                        "ANSWER: <相方へ渡す正確な要約・回答>\n"
+                        "ANSWER: <concise accurate English summary/answer for your partner>\n"
                         "SAY: <放送用の短い一言>\n"
                         "SAY_EN: <short English subtitle>"
                     ),
@@ -1825,9 +1827,9 @@ def run_turn(
                     f"相方（{cfg.writer_name}）が `{shown_write_name}` を書き込みました。\n"
                     f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                     f"あなたが読み込んだ中身:\n---\n{written_preview}\n---{py_exec_section}\n\n"
-                    "記憶としてちゃんと役に立つか短く検品して関西弁でコメントしてください。\n"
+                    "記憶としてちゃんと役に立つか短く検品して英語でレビューし、SAYは関西弁でコメントしてください。\n"
                     "形式:\n"
-                    "REVIEW: <検品コメント>\n"
+                    "REVIEW: <concise witty English review comment>\n"
                     f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
@@ -1875,9 +1877,9 @@ def run_turn(
                         f"`{ERROR_LOG_FILE}` がポコッと出てきました。\n"
                         f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                         f"あなたが読み込んだエラーログ:\n---\n{err_preview}\n---\n\n"
-                        "このエラーログを読んで落胆しつつ関西弁でツッコんでください。\n"
+                        "このエラーログを読んで落胆しつつ英語でレビューし、SAYは関西弁でツッコんでください。\n"
                         "形式:\n"
-                        "REVIEW: <エラーへのツッコミ>\n"
+                        "REVIEW: <concise witty English comment on the error>\n"
                         f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
                         "SAY: <放送用の短い一言>\n"
                         "SAY_EN: <short English subtitle>"
