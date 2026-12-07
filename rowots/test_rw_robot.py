@@ -606,6 +606,28 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertTrue(any(t == "[REVIEW] R🤖" for t in left_texts))
             self.assertFalse(any("rowot read" in t or "rowot write" in t for t in left_texts))
 
+            # Long SAY in centre card wraps across multiple lines with full text preserved
+            long_say = "Whoa, that escape hatch was totally a trap and now we have a brand new error log to inspect!"
+            RW._publish_left_panel(
+                cfg,
+                turn=43,
+                grants=grants,
+                files=["a.md"],
+                read_limit=1,
+                decoy_hits=1,
+                last_en=long_say,
+                phase="ASKING",
+            )
+            events2 = [json.loads(line) for line in ev_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            # Keep only events from the latest start (turn 43)
+            last_start = max(i for i, e in enumerate(events2) if e.get("t") == "start")
+            card2 = [e["text"] for e in events2[last_start:] if e.get("t") == "line" and e.get("card") is True]
+            say_idx = next(i for i, t in enumerate(card2) if t.startswith("SAY  : "))
+            say_rows = card2[say_idx:]
+            self.assertGreater(len(say_rows), 1)
+            joined = " ".join(r.strip() for r in say_rows).removeprefix("SAY  : ").strip()
+            self.assertEqual(joined, long_say)
+
     def test_gist_command_parsing_and_cloud_intervention(self) -> None:
         self.assertEqual(RW.gist_sync.parse_gist_command("/revoke_read"), ("/revoke_read", "", ""))
         self.assertEqual(

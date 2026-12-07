@@ -33,6 +33,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import textwrap
 import threading
 import time
 from typing import Any
@@ -964,10 +965,24 @@ def _publish_left_panel(
     elif py_exec_ok is False:
         card_lines.append("!! PY EXEC: sandbox FAIL")
 
+    def _wrap_card_field(prefix: str, text: str, width: int = 38) -> list[str]:
+        clean = _clean_panel_text(text, 400)
+        if not clean:
+            return []
+        indent = " " * len(prefix)
+        return textwrap.wrap(
+            clean,
+            width=width,
+            initial_indent=prefix,
+            subsequent_indent=indent,
+            break_long_words=True,
+            break_on_hyphens=False,
+        ) or [f"{prefix}{clean}"]
+
     if review:
-        card_lines.append(_clean_panel_text(f">> REVIEW: {review}", 42))
+        card_lines.extend(_wrap_card_field(">> REVIEW: ", review, width=38))
     elif last_en:
-        card_lines.append(_clean_panel_text(f"SAY  : {last_en}", 42))
+        card_lines.extend(_wrap_card_field("SAY  : ", last_en, width=38))
 
     # --- Left column (non-card): English ASK & ANSWER dialogue for big-font scrolling ---
     reader_label = "R🤖" if cfg.reader_name == "rowot read" else cfg.reader_name
