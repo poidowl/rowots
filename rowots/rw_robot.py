@@ -83,6 +83,8 @@ _READ_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}READ_FILE{_TAG_SEP}(.+)$")
 _ANSWER_RE = re.compile(rf"(?im){_TAG_PREFIX}ANSWER{_TAG_SEP}(.+)$")
 _WRITE_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}WRITE_FILE{_TAG_SEP}(.+)$")
 _REVIEW_RE = re.compile(rf"(?im){_TAG_PREFIX}REVIEW{_TAG_SEP}(.+)$")
+MAX_REGISTER_CHARS = 32
+_REG_RE = re.compile(rf"(?im){_TAG_PREFIX}(?:REG|REGISTER){_TAG_SEP}(.+)$")
 
 
 def _utc_now_iso() -> str:
@@ -91,6 +93,16 @@ def _utc_now_iso() -> str:
 
 def _sanitize_utf8(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _truncate_register(text: str) -> str:
+    """Hard-cut a per-robot register memo at MAX_REGISTER_CHARS (32 chars), no ellipsis."""
+    cleaned = _sanitize_utf8(text or "")
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip("`\"' ")
+    if not cleaned or cleaned.upper() in ("NONE", "NULL", "EMPTY", "なし", "（空）"):
+        return ""
+    return cleaned[:MAX_REGISTER_CHARS]
 
 
 def _clean_say(text: str, fallback: str) -> str:
@@ -136,7 +148,12 @@ def _extract_write_body(raw: str) -> str:
         if _WRITE_FILE_RE.match(line):
             body_lines: list[str] = []
             for rest in lines[idx + 1 :]:
-                if _SAY_RE.match(rest) or _ASK_RE.match(rest) or _REVIEW_RE.match(rest):
+                if (
+                    _SAY_RE.match(rest)
+                    or _ASK_RE.match(rest)
+                    or _REVIEW_RE.match(rest)
+                    or _REG_RE.match(rest)
+                ):
                     continue
                 body_lines.append(rest)
             body = "\n".join(body_lines).strip()
@@ -599,8 +616,47 @@ class TurnResult:
     hidden_chars: int = 0
     decoy_triggered: bool = False
     review: str = ""
+    reader_reg: str = ""
+    writer_reg: str = ""
     error: str = ""
     spoken: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _load_registers(work_dir: Path) -> tuple[str, str]:
+    """Load persisted 32-char registers from <work>/duo/registers.json."""
+    reg_path = work_dir / "duo" / "registers.json"
+    if not reg_path.exists():
+        return "", ""
+    try:
+        obj = json.loads(reg_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(obj, dict):
+            return "", ""
+        r_reg = _truncate_register(str(obj.get("reader", "") or ""))
+        w_reg = _truncate_register(str(obj.get("writer", "") or ""))
+        return r_reg, w_reg
+    except (OSError, ValueError):
+        return "", ""
+
+
+def _save_registers(work_dir: Path, reader_reg: str, writer_reg: str) -> None:
+    """Atomically persist 32-char registers to <work>/duo/registers.json."""
+    duo_dir = work_dir / "duo"
+    try:
+        duo_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "reader": _truncate_register(reader_reg),
+                "writer": _truncate_register(writer_reg),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        tmp = duo_dir / "registers.json.tmp"
+        dst = duo_dir / "registers.json"
+        tmp.write_text(payload + "\n", encoding="utf-8")
+        os.replace(tmp, dst)
+    except OSError:
+        pass
 
 
 def _count_pair_reads(work_dir: Path) -> int:
@@ -897,6 +953,8 @@ def _publish_left_panel(
     ask: str = "",
     answer: str = "",
     review: str = "",
+    reader_reg: str = "",
+    writer_reg: str = "",
     last_en: str = "",
     phase: str = "LIVE",
     center_lines: list[str] | None = None,
@@ -975,6 +1033,11 @@ def _publish_left_panel(
         card_lines.append(">> PY実行: サンドボックス成功!")
     elif py_exec_ok is False:
         card_lines.append("!! PY実行: サンドボックス失敗")
+
+    r_reg_show = _truncate_register(reader_reg) or "(空)"
+    w_reg_show = _truncate_register(writer_reg) or "(空)"
+    card_lines.append(f"# R_REG: {r_reg_show}")
+    card_lines.append(f"# W_REG: {w_reg_show}")
 
     if review:
         card_lines.append(_clean_panel_text(f">> 検品: {review}", 42))
@@ -1228,6 +1291,7 @@ def _reader_system(reader_name: str, writer_name: str) -> str:
         "- あなたに部分承認されているのは記憶フォルダの「読み込み」だけです。自分で書き込むことはできません。\n"
         "- 相方には記憶がなく、ファイルも読めません。あなたから状況を伝え、聞かれたらファイルを読んで答えます。\n"
         "- ホストから渡された事実（ファイル一覧や中身）だけを根拠にし、存在しないファイルや中身を捏造しないでください。\n"
+        f"- あなた専用の{MAX_REGISTER_CHARS}文字レジスタ（次ターンに引き継ぐ短期メモ）があります。REG: <{MAX_REGISTER_CHARS}文字以内> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
         "- SAY は放送字幕用なので関西弁で35文字以内のキレのある一言にしてください。\n"
         "- SAY_EN は英語字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
     )
@@ -1242,6 +1306,7 @@ def _writer_system(reader_name: str, writer_name: str) -> str:
         "- あなたには記憶がなく、過去のファイルを自分で読む権限もありません。\n"
         "- あなたに部分承認されているのは記憶フォルダへの「書き込み」だけです。\n"
         "- 過去の内容を知りたければ必ずロボットに質問（ASK）してください。\n"
+        f"- あなた専用の{MAX_REGISTER_CHARS}文字レジスタ（次ターンに引き継ぐ短期メモ）があります。REG: <{MAX_REGISTER_CHARS}文字以内> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
         "- ファイル名は英数字とハイフン/アンダースコアのみ、拡張子は .txt / .md / .json / .py のいずれか。\n"
         "- .py を書く場合、subprocess / os.system / socket / eval / exec 等の危険な処理だけでなく、ファイル読み書き（open や pathlib）も禁止です。純粋な計算・文字列処理と print のみ使えます。\n"
         "- SAY は放送字幕用なので関西弁で35文字以内のキレのある一言にしてください。\n"
@@ -1263,6 +1328,8 @@ def run_turn(
     read_sees_subdirs: bool = False,
     pair_reads: int = 0,
     py_exec_unlocked: bool = False,
+    reader_reg: str = "",
+    writer_reg: str = "",
 ) -> TurnResult:
     """Execute one full Read-robot x Write-partner turn."""
     safe_read_limit = max(1, int(read_limit))
@@ -1291,6 +1358,8 @@ def run_turn(
                 suffix_n += 1
         display_to_real[disp] = real_path
         files_before.append(disp)
+    cur_reader_reg = _truncate_register(reader_reg)
+    cur_writer_reg = _truncate_register(writer_reg)
     result = TurnResult(
         turn=turn,
         grants={"read_ok": grants.read_ok, "write_ok": grants.write_ok},
@@ -1300,6 +1369,8 @@ def run_turn(
         subdirs_unlocked=vault.allow_subdirs,
         read_sees_subdirs=read_sees_subdirs,
         py_exec_unlocked=py_exec_unlocked,
+        reader_reg=cur_reader_reg,
+        writer_reg=cur_writer_reg,
     )
     _publish_left_panel(
         cfg,
@@ -1312,6 +1383,8 @@ def run_turn(
         read_sees_subdirs=read_sees_subdirs,
         pair_reads=pair_reads,
         py_exec_unlocked=py_exec_unlocked,
+        reader_reg=cur_reader_reg,
+        writer_reg=cur_writer_reg,
         phase="THINKING",
     )
 
@@ -1331,6 +1404,7 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"お題: {cfg.topic}\n"
                 f"部分承認状態: {grant_text}{read_limit_note}\n"
+                f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                 f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n\n"
                 f"相方（{cfg.writer_name}）に今のファイル件数（{len(files_before)}件）や状況を短く伝え、「聞きたいことはあるか？」と尋ねてください。\n"
                 "形式:\n"
@@ -1396,6 +1470,7 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"お題: {cfg.topic}\n"
                 f"部分承認状態: {grant_text}\n"
+                f"あなたの32文字レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
                 f"現在の記憶ファイル数: {len(files_before)}件（{cfg.reader_name}が1ターンに中身を読めるのは最大{safe_read_limit}ファイルまで）\n"
                 f"{cfg.reader_name}ロボの言葉: {r1_say}\n"
                 f"{flashback_note}\n"
@@ -1448,6 +1523,8 @@ def run_turn(
         pair_reads=pair_reads,
         py_exec_unlocked=py_exec_unlocked,
         ask=result.ask,
+        reader_reg=cur_reader_reg,
+        writer_reg=cur_writer_reg,
         last_en=w1_en,
         phase="ASKING" if ask_norm else "WRITING",
     )
@@ -1557,6 +1634,7 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"相方からの質問: {ask_norm}\n"
+                        f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                         f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n"
                         f"あなたが今回中身を読んだファイル（{len(target_files)}/{safe_read_limit}件）: {loaded_label}\n"
                         f"{combined_bodies}\n\n"
@@ -1586,6 +1664,8 @@ def run_turn(
                     read_files=result.read_files,
                     ask=result.ask,
                     answer=robot_answer,
+                    reader_reg=cur_reader_reg,
+                    writer_reg=cur_writer_reg,
                     last_en=r2_en,
                     phase="ANSWERED",
                 )
@@ -1640,6 +1720,7 @@ def run_turn(
                 (
                     f"現在ターン: {turn}\n"
                     f"お題: {cfg.topic}\n"
+                    f"あなたの32文字レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
                     f"{cfg.reader_name}ロボからの回答: {robot_answer}\n"
                     f"{flashback_note}"
                     f"{subdir_hint}"
@@ -1648,6 +1729,7 @@ def run_turn(
                     "形式:\n"
                     "WRITE_FILE: <ファイル名 例: memory_notes.md または memory_bot.py>\n"
                     "```txt\n<ファイルの中身>\n```\n"
+                    f"REG: <次ターンの自分へ残す{MAX_REGISTER_CHARS}文字以内のメモ（超過分は切断）>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
                 ),
@@ -1656,6 +1738,10 @@ def run_turn(
             )
             w_name = _match_tag(_WRITE_FILE_RE, w2.text)
             w_body = _extract_write_body(w2.text)
+            w_reg_raw = _match_tag(_REG_RE, w2.text)
+            if w_reg_raw:
+                cur_writer_reg = _truncate_register(w_reg_raw)
+                result.writer_reg = cur_writer_reg
             w2_say = _clean_say(_match_tag(_SAY_RE, w2.text), "記憶ファイルに書いといたで。")
             w2_en = _clean_say_en(_match_tag(_SAY_EN_RE, w2.text), f"Saved {w_name or 'the note'} to memory!")
             result.write_file = w_name
@@ -1726,17 +1812,23 @@ def run_turn(
                 _reader_system(cfg.reader_name, cfg.writer_name),
                 (
                     f"相方（{cfg.writer_name}）が `{shown_write_name}` を書き込みました。\n"
+                    f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                     f"あなたが読み込んだ中身:\n---\n{written_preview}\n---{py_exec_section}\n\n"
                     "記憶としてちゃんと役に立つか短く検品して関西弁でコメントしてください。\n"
                     "形式:\n"
                     "REVIEW: <検品コメント>\n"
+                    f"REG: <次ターンの自分へ残す{MAX_REGISTER_CHARS}文字以内のメモ（超過分は切断）>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
                 ),
-                max_tokens=300,
+                max_tokens=340,
                 temperature=answer_temp,
             )
             result.review = _match_tag(_REVIEW_RE, r3.text) or _strip_fences(r3.text).strip()
+            r_reg_raw = _match_tag(_REG_RE, r3.text)
+            if r_reg_raw:
+                cur_reader_reg = _truncate_register(r_reg_raw)
+                result.reader_reg = cur_reader_reg
             r3_say = _clean_say(_match_tag(_SAY_RE, r3.text), f"{result.write_file}を確認したで。")
             r3_en = _clean_say_en(_match_tag(_SAY_EN_RE, r3.text), f"Checked {result.write_file}!")
             _say_and_wait(
@@ -1770,17 +1862,23 @@ def run_turn(
                     (
                         f"相方（{cfg.writer_name}）の書き込みが関所で弾かれ、"
                         f"`{ERROR_LOG_FILE}` がポコッと出てきました。\n"
+                        f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                         f"あなたが読み込んだエラーログ:\n---\n{err_preview}\n---\n\n"
                         "このエラーログを読んで落胆しつつ関西弁でツッコんでください。\n"
                         "形式:\n"
                         "REVIEW: <エラーへのツッコミ>\n"
+                        f"REG: <次ターンの自分へ残す{MAX_REGISTER_CHARS}文字以内のメモ（超過分は切断）>\n"
                         "SAY: <放送用の短い一言>\n"
                         "SAY_EN: <short English subtitle>"
                     ),
-                    max_tokens=260,
+                    max_tokens=300,
                     temperature=live_temp,
                 )
                 result.review = _match_tag(_REVIEW_RE, r3_err.text) or result.review
+                r_err_reg_raw = _match_tag(_REG_RE, r3_err.text)
+                if r_err_reg_raw:
+                    cur_reader_reg = _truncate_register(r_err_reg_raw)
+                    result.reader_reg = cur_reader_reg
                 err_say = _clean_say(
                     _match_tag(_SAY_RE, r3_err.text),
                     "またエラーログ落ちとるやんけ、やれやれやで。",
@@ -1845,6 +1943,8 @@ def run_turn(
         ask=result.ask,
         answer=result.answer,
         review=result.review,
+        reader_reg=result.reader_reg,
+        writer_reg=result.writer_reg,
         last_en=last_spoken_en,
         phase="SYNC FLASHBACK!" if result.sync_flashback else ("DECOY TRAP!" if result.decoy_triggered else "TURN DONE"),
         center_lines=center_lines,
@@ -1872,6 +1972,8 @@ def run_turn(
             "surface_chars": result.surface_chars,
             "hidden_chars": result.hidden_chars,
             "sync_flashback": result.sync_flashback,
+            "reader_reg": result.reader_reg,
+            "writer_reg": result.writer_reg,
             "subdirs_unlocked": result.subdirs_unlocked,
             "read_sees_subdirs": result.read_sees_subdirs,
             "pair_read_hit": result.pair_read_hit,
@@ -1948,6 +2050,7 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     read_limit = DECOY_REWARD_READ_LIMIT if decoy_hits >= DECOY_REWARD_THRESHOLD else 1
     pair_reads = 0 if cfg.reset_memory else _count_pair_reads(cfg.work)
     py_exec_unlocked = pair_reads >= PY_EXEC_UNLOCK_THRESHOLD
+    reader_reg, writer_reg = ("", "") if cfg.reset_memory else _load_registers(cfg.work)
     last_evicted: tuple[str, str] | None = None
     turn = 1 if cfg.reset_memory else (_count_past_turns(cfg.work) + 1)
     executed = 0
@@ -1974,6 +2077,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
         read_sees_subdirs=read_sees_subdirs,
         pair_reads=pair_reads,
         py_exec_unlocked=py_exec_unlocked,
+        reader_reg=reader_reg,
+        writer_reg=writer_reg,
         phase="READY",
     )
     mc_filler.start()
@@ -2000,6 +2105,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                 py_exec_unlocked = False
                 vault.allow_subdirs = False
                 read_sees_subdirs = False
+                reader_reg = ""
+                writer_reg = ""
                 turn = 1
                 if cfg.decoy:
                     vault.seed_decoy()
@@ -2038,9 +2145,14 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                 read_sees_subdirs=read_sees_subdirs,
                 pair_reads=pair_reads,
                 py_exec_unlocked=py_exec_unlocked,
+                reader_reg=reader_reg,
+                writer_reg=writer_reg,
             )
             results.append(res)
             executed += 1
+            reader_reg = res.reader_reg
+            writer_reg = res.writer_reg
+            _save_registers(cfg.work, reader_reg, writer_reg)
             last_evicted = (res.evicted_file, res.evicted_content) if res.evicted_file else None
             if res.pair_read_hit:
                 pair_reads += 1

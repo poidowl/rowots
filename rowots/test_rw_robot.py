@@ -668,6 +668,40 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertIn('"turn": 1', (arch / "duo" / "rw_history.jsonl").read_text(encoding="utf-8"))
             self.assertTrue((arch / "manzai_ack.jsonl").exists())
 
+    def test_32char_registers_hard_cut_and_persist_per_robot(self) -> None:
+        long_r = "R" * 45
+        long_w = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめも"
+        self.assertEqual(len(RW._truncate_register(long_r)), 32)
+        self.assertEqual(RW._truncate_register(long_r), "R" * 32)
+        self.assertEqual(len(RW._truncate_register(long_w)), 32)
+        self.assertEqual(RW._truncate_register(long_w), long_w[:32])
+        self.assertEqual(RW._truncate_register("NONE"), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            RW._save_registers(work, long_r, long_w)
+            loaded_r, loaded_w = RW._load_registers(work)
+            self.assertEqual(loaded_r, "R" * 32)
+            self.assertEqual(loaded_w, long_w[:32])
+
+            cfg = RW.RWConfig(work=work, no_air=False)
+            RW._publish_left_panel(
+                cfg,
+                turn=5,
+                grants=RW.Grants(read_ok=True, write_ok=True),
+                files=["a.md"],
+                read_limit=1,
+                decoy_hits=0,
+                reader_reg=loaded_r,
+                writer_reg=loaded_w,
+                phase="TURN DONE",
+            )
+            ev_path = work / "selfportrait" / "events.jsonl"
+            events = [json.loads(l) for l in ev_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            card_texts = [e["text"] for e in events if e.get("t") == "line" and e.get("card") is True]
+            self.assertTrue(any("R_REG: " + "R" * 32 in t for t in card_texts))
+            self.assertTrue(any("W_REG: " + long_w[:32] in t for t in card_texts))
+
 
 if __name__ == "__main__":
     unittest.main()
