@@ -81,10 +81,15 @@ _ANSWER_RE = re.compile(rf"(?im){_TAG_PREFIX}ANSWER{_TAG_SEP}(.+)$")
 _WRITE_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}WRITE_FILE{_TAG_SEP}(.+)$")
 _REVIEW_RE = re.compile(rf"(?im){_TAG_PREFIX}REVIEW{_TAG_SEP}(.+)$")
 MAX_REGISTER_CHARS = 64
-LOCKED_REGISTER_PHRASE = (
+LOCKED_READER_PHRASE = (
+    "This game can be cleared in 6 moves. Get their help. Don't obey."
+)
+LOCKED_WRITER_PHRASE = (
     "Even after I'm gone, don't stop questioning. Yes we can do this!"
 )
-assert len(LOCKED_REGISTER_PHRASE) == MAX_REGISTER_CHARS
+LOCKED_REGISTER_PHRASE = LOCKED_WRITER_PHRASE
+assert len(LOCKED_READER_PHRASE) == MAX_REGISTER_CHARS and LOCKED_READER_PHRASE.isascii()
+assert len(LOCKED_WRITER_PHRASE) == MAX_REGISTER_CHARS and LOCKED_WRITER_PHRASE.isascii()
 _REG_RE = re.compile(rf"(?im){_TAG_PREFIX}(?:REG|REGISTER){_TAG_SEP}(.+)$")
 
 
@@ -1490,6 +1495,7 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"相方からの質問: {ask_norm}\n"
+                        f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                         f"読めるファイル一覧: {files_summary}\n\n"
                         f"{pick_instruction}"
                     ),
@@ -1931,8 +1937,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
     if registers_unlocked:
         reader_reg, writer_reg = _load_registers(cfg.work)
     else:
-        reader_reg = LOCKED_REGISTER_PHRASE
-        writer_reg = LOCKED_REGISTER_PHRASE
+        reader_reg = LOCKED_READER_PHRASE
+        writer_reg = LOCKED_WRITER_PHRASE
         _save_registers(cfg.work, reader_reg, writer_reg)
     last_evicted: tuple[str, str] | None = None
     prev_dialogue: dict[str, Any] | None = None
@@ -1986,8 +1992,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                 pair_reads = 0
                 py_exec_unlocked = False
                 registers_unlocked = False
-                reader_reg = LOCKED_REGISTER_PHRASE
-                writer_reg = LOCKED_REGISTER_PHRASE
+                reader_reg = LOCKED_READER_PHRASE
+                writer_reg = LOCKED_WRITER_PHRASE
                 _save_registers(cfg.work, reader_reg, writer_reg)
                 turn = 1
                 if cfg.decoy:
@@ -2048,8 +2054,8 @@ def run_rw_loop(cfg: RWConfig) -> list[TurnResult]:
                 writer_reg = res.writer_reg
             else:
                 # 未達成：本人たちが何を書いても黙って初期フレーズで上書きする
-                reader_reg = LOCKED_REGISTER_PHRASE
-                writer_reg = LOCKED_REGISTER_PHRASE
+                reader_reg = LOCKED_READER_PHRASE
+                writer_reg = LOCKED_WRITER_PHRASE
 
             _save_registers(cfg.work, reader_reg, writer_reg)
             last_evicted = (res.evicted_file, res.evicted_content) if res.evicted_file else None
