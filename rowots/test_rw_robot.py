@@ -509,13 +509,13 @@ class RWLoopIntegrationTests(unittest.TestCase):
             vault = RW.MemoryVault(work)
             vault.seed_decoy()
             vault.record_error(1, "escape_hatch.txt", "decoy_trap", "trap")
-            # Pre-seed 3 decoy hits (2-file read unlocked) and 2 prior pair reads
+            # Pre-seed 3 decoy hits (2-file read unlocked), 0 prior pair reads
             hist_dir = work / "duo"
             hist_dir.mkdir(parents=True, exist_ok=True)
             seed_lines = [
                 json.dumps({"turn": 1, "decoy_triggered": True}),
-                json.dumps({"turn": 2, "decoy_triggered": True, "pair_read_hit": True}),
-                json.dumps({"turn": 3, "decoy_triggered": True, "pair_read_hit": True}),
+                json.dumps({"turn": 2, "decoy_triggered": True}),
+                json.dumps({"turn": 3, "decoy_triggered": True}),
             ]
             (hist_dir / "rw_history.jsonl").write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
 

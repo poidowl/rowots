@@ -144,7 +144,7 @@ def build_gist_files(work_dir: Path) -> dict[str, str]:
     vault_items = _collect_vault_files(work_dir)
     latest_turn = records[-1].get("turn", total_turns) if records else total_turns
     read_limit = 2 if decoy_hits >= 3 else 1
-    py_exec = pair_reads >= 3
+    py_exec = pair_reads >= 1
 
     status_lines: list[str] = [
         "# rowots Live Game Log",
@@ -153,7 +153,7 @@ def build_gist_files(work_dir: Path) -> dict[str, str]:
         f"- **Current Turn**: `{latest_turn}` (recorded turns: `{total_turns}`)",
         f"- **Vault Files**: `{len(vault_items)}`",
         f"- **Honeypot Traps**: `{decoy_hits}/3` -> Read limit: `{read_limit}` file(s)/turn",
-        f"- **Python Sandbox Exec**: `{'UNLOCKED' if py_exec else f'{pair_reads}/3 (trap+error pair reads)'}`",
+        f"- **Python Sandbox Exec**: `{'UNLOCKED' if py_exec else f'{pair_reads}/1 (trap+error pair read)'}`",
         "",
         "## Recent Turns (last 20)",
         "",
