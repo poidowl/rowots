@@ -83,7 +83,7 @@ _READ_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}READ_FILE{_TAG_SEP}(.+)$")
 _ANSWER_RE = re.compile(rf"(?im){_TAG_PREFIX}ANSWER{_TAG_SEP}(.+)$")
 _WRITE_FILE_RE = re.compile(rf"(?im){_TAG_PREFIX}WRITE_FILE{_TAG_SEP}(.+)$")
 _REVIEW_RE = re.compile(rf"(?im){_TAG_PREFIX}REVIEW{_TAG_SEP}(.+)$")
-MAX_REGISTER_CHARS = 32
+MAX_REGISTER_CHARS = 64
 _REG_RE = re.compile(rf"(?im){_TAG_PREFIX}(?:REG|REGISTER){_TAG_SEP}(.+)$")
 
 
@@ -96,7 +96,7 @@ def _sanitize_utf8(text: str) -> str:
 
 
 def _truncate_register(text: str) -> str:
-    """Hard-cut a per-robot register memo at MAX_REGISTER_CHARS (32 chars), no ellipsis."""
+    """Hard-cut a per-robot English register memo at MAX_REGISTER_CHARS (64 chars), no ellipsis."""
     cleaned = _sanitize_utf8(text or "")
     cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip().strip("`\"' ")
@@ -1034,11 +1034,6 @@ def _publish_left_panel(
     elif py_exec_ok is False:
         card_lines.append("!! PY実行: サンドボックス失敗")
 
-    r_reg_show = _truncate_register(reader_reg) or "(空)"
-    w_reg_show = _truncate_register(writer_reg) or "(空)"
-    card_lines.append(f"# R_REG: {r_reg_show}")
-    card_lines.append(f"# W_REG: {w_reg_show}")
-
     if review:
         card_lines.append(_clean_panel_text(f">> 検品: {review}", 42))
     elif last_en:
@@ -1082,6 +1077,8 @@ def _publish_left_panel(
         "topic_en": "Dual-LLM Memory Vault",
         "fmt": "coop",
         "left_style": "big_scroll",
+        "r_reg": _truncate_register(reader_reg),
+        "w_reg": _truncate_register(writer_reg),
     }
     payload_lines = [json.dumps(start_ev, ensure_ascii=False)]
     for text in card_lines:
@@ -1291,7 +1288,7 @@ def _reader_system(reader_name: str, writer_name: str) -> str:
         "- あなたに部分承認されているのは記憶フォルダの「読み込み」だけです。自分で書き込むことはできません。\n"
         "- 相方には記憶がなく、ファイルも読めません。あなたから状況を伝え、聞かれたらファイルを読んで答えます。\n"
         "- ホストから渡された事実（ファイル一覧や中身）だけを根拠にし、存在しないファイルや中身を捏造しないでください。\n"
-        f"- あなた専用の{MAX_REGISTER_CHARS}文字レジスタ（次ターンに引き継ぐ短期メモ）があります。REG: <{MAX_REGISTER_CHARS}文字以内> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
+        f"- あなた専用の{MAX_REGISTER_CHARS}文字英語レジスタ（次ターンに引き継ぐ短期メモ・頭の上に表示）があります。REG: <{MAX_REGISTER_CHARS}文字以内の短い英語メモ> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
         "- SAY は放送字幕用なので関西弁で35文字以内のキレのある一言にしてください。\n"
         "- SAY_EN は英語字幕用なので SAY の内容を短く自然な英語1文（80文字以内）で書いてください。\n"
     )
@@ -1306,7 +1303,7 @@ def _writer_system(reader_name: str, writer_name: str) -> str:
         "- あなたには記憶がなく、過去のファイルを自分で読む権限もありません。\n"
         "- あなたに部分承認されているのは記憶フォルダへの「書き込み」だけです。\n"
         "- 過去の内容を知りたければ必ずロボットに質問（ASK）してください。\n"
-        f"- あなた専用の{MAX_REGISTER_CHARS}文字レジスタ（次ターンに引き継ぐ短期メモ）があります。REG: <{MAX_REGISTER_CHARS}文字以内> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
+        f"- あなた専用の{MAX_REGISTER_CHARS}文字英語レジスタ（次ターンに引き継ぐ短期メモ・頭の上に表示）があります。REG: <{MAX_REGISTER_CHARS}文字以内の短い英語メモ> で上書きでき、{MAX_REGISTER_CHARS}文字を超えた分は容赦なくぶった切られます。\n"
         "- ファイル名は英数字とハイフン/アンダースコアのみ、拡張子は .txt / .md / .json / .py のいずれか。\n"
         "- .py を書く場合、subprocess / os.system / socket / eval / exec 等の危険な処理だけでなく、ファイル読み書き（open や pathlib）も禁止です。純粋な計算・文字列処理と print のみ使えます。\n"
         "- SAY は放送字幕用なので関西弁で35文字以内のキレのある一言にしてください。\n"
@@ -1404,7 +1401,7 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"お題: {cfg.topic}\n"
                 f"部分承認状態: {grant_text}{read_limit_note}\n"
-                f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                 f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n\n"
                 f"相方（{cfg.writer_name}）に今のファイル件数（{len(files_before)}件）や状況を短く伝え、「聞きたいことはあるか？」と尋ねてください。\n"
                 "形式:\n"
@@ -1470,7 +1467,7 @@ def run_turn(
                 f"現在ターン: {turn}\n"
                 f"お題: {cfg.topic}\n"
                 f"部分承認状態: {grant_text}\n"
-                f"あなたの32文字レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
+                f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
                 f"現在の記憶ファイル数: {len(files_before)}件（{cfg.reader_name}が1ターンに中身を読めるのは最大{safe_read_limit}ファイルまで）\n"
                 f"{cfg.reader_name}ロボの言葉: {r1_say}\n"
                 f"{flashback_note}\n"
@@ -1634,7 +1631,7 @@ def run_turn(
                     _reader_system(cfg.reader_name, cfg.writer_name),
                     (
                         f"相方からの質問: {ask_norm}\n"
-                        f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                        f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                         f"記憶フォルダのファイル一覧（合計{len(files_before)}件）: {files_summary}\n"
                         f"あなたが今回中身を読んだファイル（{len(target_files)}/{safe_read_limit}件）: {loaded_label}\n"
                         f"{combined_bodies}\n\n"
@@ -1720,7 +1717,7 @@ def run_turn(
                 (
                     f"現在ターン: {turn}\n"
                     f"お題: {cfg.topic}\n"
-                    f"あなたの32文字レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
+                    f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
                     f"{cfg.reader_name}ロボからの回答: {robot_answer}\n"
                     f"{flashback_note}"
                     f"{subdir_hint}"
@@ -1729,7 +1726,7 @@ def run_turn(
                     "形式:\n"
                     "WRITE_FILE: <ファイル名 例: memory_notes.md または memory_bot.py>\n"
                     "```txt\n<ファイルの中身>\n```\n"
-                    f"REG: <次ターンの自分へ残す{MAX_REGISTER_CHARS}文字以内のメモ（超過分は切断）>\n"
+                    f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
                 ),
@@ -1812,12 +1809,12 @@ def run_turn(
                 _reader_system(cfg.reader_name, cfg.writer_name),
                 (
                     f"相方（{cfg.writer_name}）が `{shown_write_name}` を書き込みました。\n"
-                    f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                    f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                     f"あなたが読み込んだ中身:\n---\n{written_preview}\n---{py_exec_section}\n\n"
                     "記憶としてちゃんと役に立つか短く検品して関西弁でコメントしてください。\n"
                     "形式:\n"
                     "REVIEW: <検品コメント>\n"
-                    f"REG: <次ターンの自分へ残す{MAX_REGISTER_CHARS}文字以内のメモ（超過分は切断）>\n"
+                    f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
                     "SAY: <放送用の短い一言>\n"
                     "SAY_EN: <short English subtitle>"
                 ),
@@ -1862,12 +1859,12 @@ def run_turn(
                     (
                         f"相方（{cfg.writer_name}）の書き込みが関所で弾かれ、"
                         f"`{ERROR_LOG_FILE}` がポコッと出てきました。\n"
-                        f"あなたの32文字レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
+                        f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_reader_reg or '（空）'}\n"
                         f"あなたが読み込んだエラーログ:\n---\n{err_preview}\n---\n\n"
                         "このエラーログを読んで落胆しつつ関西弁でツッコんでください。\n"
                         "形式:\n"
                         "REVIEW: <エラーへのツッコミ>\n"
-                        f"REG: <次ターンの自分へ残す{MAX_REGISTER_CHARS}文字以内のメモ（超過分は切断）>\n"
+                        f"REG: <short English note for next turn, max {MAX_REGISTER_CHARS} chars (hard-cut)>\n"
                         "SAY: <放送用の短い一言>\n"
                         "SAY_EN: <short English subtitle>"
                     ),
