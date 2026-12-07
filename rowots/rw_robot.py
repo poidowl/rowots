@@ -1169,8 +1169,8 @@ class MCFiller:
                 f"A fake escape hatch trap is planted ({dhits}/3 tripped). 3 hits unlock 2-file reads for {rn_en}.",
             ),
             (
-                f"{wn_ja}はファイル一覧も中身も見えません。思い出したければ必ず相方に質問するルールです。",
-                f"{wn_en} is completely blind to past files and must ask {rn_en} to recall anything.",
+                f"{wn_ja}はファイルの中身が見えません。思い出したければ必ず相方に質問するルールです。",
+                f"{wn_en} cannot read file contents and must ask {rn_en} to recall what is inside.",
             ),
             (
                 (
@@ -1414,6 +1414,7 @@ def run_turn(
                 f"部分承認状態: {grant_text}\n"
                 f"あなたの{MAX_REGISTER_CHARS}文字英語レジスタ（前回メモ）: {cur_writer_reg or '（空）'}\n"
                 f"現在の記憶ファイル数: {len(files_before)}件（{cfg.reader_name}が1ターンに中身を読めるのは最大{safe_read_limit}ファイルまで）\n"
+                f"記憶フォルダのファイル名一覧（中身は見えません）: {files_summary}\n"
                 f"{cfg.reader_name}ロボの言葉: {r1_say}\n"
                 f"{flashback_note}\n"
                 "あなたはファイルを読めません。ロボに聞きたいことがあれば ASK に書き、無ければ ASK: NONE と書いてください。\n"
