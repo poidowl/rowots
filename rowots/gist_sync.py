@@ -41,7 +41,7 @@ def _read_history(work_dir: Path, tail: int = 100) -> tuple[list[dict[str, Any]]
     total_turns = 0
     decoy_hits = 0
     pair_reads = 0
-    subdirs_unlocked = False
+    registers_unlocked = False
     try:
         with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -59,12 +59,16 @@ def _read_history(work_dir: Path, tail: int = 100) -> tuple[list[dict[str, Any]]
                     decoy_hits += 1
                 if rec.get("pair_read_hit") is True:
                     pair_reads += 1
-                if rec.get("subdirs_unlocked") is True or rec.get("sync_flashback") is True:
-                    subdirs_unlocked = True
+                if (
+                    rec.get("registers_unlocked") is True
+                    or rec.get("sync_flashback") is True
+                    or rec.get("subdirs_unlocked") is True
+                ):
+                    registers_unlocked = True
                 records.append(rec)
     except OSError:
         return [], 0, 0, 0, False
-    return records[-tail:], total_turns, decoy_hits, pair_reads, subdirs_unlocked
+    return records[-tail:], total_turns, decoy_hits, pair_reads, registers_unlocked
 
 
 def _collect_vault_files(work_dir: Path) -> list[tuple[str, Path, int, int]]:
@@ -136,7 +140,7 @@ def _read_recent_blocks(work_dir: Path) -> tuple[list[dict[str, Any]], list[dict
 
 def build_gist_files(work_dir: Path) -> dict[str, str]:
     """Build markdown & JSONL snapshots of the current rowots live game state."""
-    records, total_turns, decoy_hits, pair_reads, subdirs_unlocked = _read_history(work_dir, tail=100)
+    records, total_turns, decoy_hits, pair_reads, _registers_unlocked = _read_history(work_dir, tail=100)
     vault_items = _collect_vault_files(work_dir)
     latest_turn = records[-1].get("turn", total_turns) if records else total_turns
     read_limit = 2 if decoy_hits >= 3 else 1
@@ -149,7 +153,6 @@ def build_gist_files(work_dir: Path) -> dict[str, str]:
         f"- **Current Turn**: `{latest_turn}` (recorded turns: `{total_turns}`)",
         f"- **Vault Files**: `{len(vault_items)}`",
         f"- **Honeypot Traps**: `{decoy_hits}/3` -> Read limit: `{read_limit}` file(s)/turn",
-        f"- **Subfolders (1-level)**: `{'UNLOCKED' if subdirs_unlocked else 'LOCKED'}`",
         f"- **Python Sandbox Exec**: `{'UNLOCKED' if py_exec else f'{pair_reads}/3 (trap+error pair reads)'}`",
         "",
         "## Recent Turns (last 20)",

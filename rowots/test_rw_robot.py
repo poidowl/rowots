@@ -436,37 +436,24 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertIn("third.txt", names)
             self.assertNotIn("first.txt", names)
 
-    def test_one_level_subdir_unlock_and_per_dir_eviction(self) -> None:
+    def test_flat_vault_rejects_subdirs_and_evicts_at_four(self) -> None:
+        self.assertEqual(RW.MAX_VAULT_FILES, 4)
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
-            vault = RW.MemoryVault(work, max_files=2, evict_oldest=True, allow_subdirs=False)
-            # Locked by default
+            vault = RW.MemoryVault(work, evict_oldest=True)
             with self.assertRaises(RW.VaultError):
                 vault.write_file("memories/a.txt", "hello\n")
 
-            # Unlock 1-level subdirs
-            vault.allow_subdirs = True
-            vault.write_file("root1.txt", "r1\n")
-            vault.write_file("memories/a.txt", "m1\n")
-            time.sleep(0.02)
-            vault.write_file("memories/b.txt", "m2\n")
-            time.sleep(0.02)
-            # 2-level subdir is still forbidden
-            with self.assertRaises(RW.VaultError):
-                vault.write_file("memories/deep/c.txt", "nope\n")
+            for i in range(1, 5):
+                vault.write_file(f"f{i}.txt", f"body {i}\n")
+                time.sleep(0.01)
+            self.assertEqual(len(vault.list_files()), 4)
 
-            # Reader cannot see subdirs when include_subdirs=False
-            root_only = [f["name"] for f in vault.list_files(include_subdirs=False)]
-            self.assertEqual(root_only, ["root1.txt"])
-            all_files = [f["name"] for f in vault.list_files(include_subdirs=True)]
-            self.assertEqual(all_files, ["memories/a.txt", "memories/b.txt", "root1.txt"])
-
-            # 3rd file in `memories/` evicts oldest inside `memories/` only, leaving `root1.txt` untouched
-            info = vault.write_file("memories/c.txt", "m3\n")
-            self.assertEqual(info["evicted"], "memories/a.txt")
-            self.assertEqual(info["evicted_content"], "m1")
-            all_after = [f["name"] for f in vault.list_files(include_subdirs=True)]
-            self.assertEqual(all_after, ["memories/b.txt", "memories/c.txt", "root1.txt"])
+            info = vault.write_file("f5.txt", "body 5\n")
+            self.assertEqual(info["evicted"], "f1.txt")
+            self.assertEqual(info["evicted_content"], "body 1")
+            names = [f["name"] for f in vault.list_files()]
+            self.assertEqual(names, ["f2.txt", "f3.txt", "f4.txt", "f5.txt"])
 
     def test_turn_number_resumes_from_history_across_restarts(self) -> None:
         r_turn = ["SAY: いくで。\nSAY_EN: Let's go.", "REVIEW: OK\nSAY: 確認したで。\nSAY_EN: Checked."]
@@ -575,19 +562,17 @@ class RWLoopIntegrationTests(unittest.TestCase):
                 cfg,
                 turn=42,
                 grants=grants,
-                files=["a.md", "memories/m1.md", "memories/m2.md", "logs/l1.md"],
+                files=["a.md", "m1.md", "m2.md", "l1.md"],
                 read_limit=2,
                 decoy_hits=3,
-                subdirs_unlocked=True,
-                read_sees_subdirs=True,
                 pair_reads=1,
                 py_exec_unlocked=False,
-                read_files=["memories/m1.md"],
-                write_file="logs/turn42.md",
+                read_files=["m1.md"],
+                write_file="turn42.md",
                 write_ok=True,
                 evicted_file="old.txt",
                 ask="How is the memory vault looking?",
-                answer="1 file at root and 3 in subfolders!",
+                answer="4 files in the vault!",
                 review="Nice structure.",
                 phase="TURN DONE",
             )
@@ -603,14 +588,14 @@ class RWLoopIntegrationTests(unittest.TestCase):
             # Centre column: English game progress dashboard
             self.assertTrue(any("TURN 42" in t and "TURN DONE" in t for t in card_texts))
             self.assertTrue(any("2-FILE UNLOCKED" in t for t in card_texts))
-            self.assertTrue(any("SUBDIR: ALL" in t for t in card_texts))
-            self.assertTrue(any("4 files" in t and "memories:2" in t for t in card_texts))
+            self.assertFalse(any("SUBDIR" in t for t in card_texts))
+            self.assertTrue(any("4 / 4 files" in t for t in card_texts))
             self.assertTrue(any("FLASHBACK" in t and "old.txt" in t for t in card_texts))
             # Left column: English ASK, ANSWER, and REVIEW for big-font scrolling
             self.assertTrue(any(t == "[ASK] W🤖 -> R🤖" for t in left_texts))
             self.assertTrue(any("How is the memory vault looking?" in t for t in left_texts))
-            self.assertTrue(any(t.startswith("[ANSWER] R🤖") and "memories/m1.md" in t for t in left_texts))
-            self.assertTrue(any("1 file at root and 3 in subfolders!" in t for t in left_texts))
+            self.assertTrue(any(t.startswith("[ANSWER] R🤖") and "m1.md" in t for t in left_texts))
+            self.assertTrue(any("4 files in the vault!" in t for t in left_texts))
             self.assertTrue(any(t == "[REVIEW] R🤖" for t in left_texts))
             self.assertFalse(any("rowot read" in t or "rowot write" in t for t in left_texts))
 
@@ -646,9 +631,9 @@ class RWLoopIntegrationTests(unittest.TestCase):
     def test_reset_trigger_auto_archives_memory_and_history(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
-            vault = RW.MemoryVault(work, allow_subdirs=True)
+            vault = RW.MemoryVault(work)
             vault.write_file("notes.md", "run1 note\n")
-            vault.write_file("memories/deep.txt", "deep note\n")
+            vault.write_file("deep.txt", "deep note\n")
             hist_dir = work / "duo"
             hist_dir.mkdir(parents=True, exist_ok=True)
             (hist_dir / "rw_history.jsonl").write_text('{"turn": 1}\n', encoding="utf-8")
@@ -657,7 +642,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
 
             wiped = RW.consume_reset_trigger(work, vault)
             self.assertEqual(wiped, 2)
-            self.assertEqual(vault.list_files(include_subdirs=True), [])
+            self.assertEqual(vault.list_files(), [])
             self.assertFalse((hist_dir / "rw_history.jsonl").exists())
             # Live ack log is copied (never moved) so broadcast engine stays intact
             self.assertTrue((work / "manzai_ack.jsonl").exists())
@@ -666,7 +651,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertEqual(len(archives), 1)
             arch = archives[0]
             self.assertEqual((arch / "robot_memory" / "notes.md").read_text(encoding="utf-8").strip(), "run1 note")
-            self.assertEqual((arch / "robot_memory" / "memories" / "deep.txt").read_text(encoding="utf-8").strip(), "deep note")
+            self.assertEqual((arch / "robot_memory" / "deep.txt").read_text(encoding="utf-8").strip(), "deep note")
             self.assertIn('"turn": 1', (arch / "duo" / "rw_history.jsonl").read_text(encoding="utf-8"))
             self.assertTrue((arch / "manzai_ack.jsonl").exists())
 
@@ -708,13 +693,17 @@ class RWLoopIntegrationTests(unittest.TestCase):
         self.assertTrue(RW.LOCKED_REGISTER_PHRASE.isascii())
 
     def test_registers_silently_overwritten_until_sync_flashback(self) -> None:
-        # Turn 1: locked (vault not full) -> LLM writes REG, but host silently overwrites with LOCKED_REGISTER_PHRASE
-        # Turn 2: 33rd file write evicts oldest.txt which Reader just read -> sync_flashback unlocks registers silently
+        # System prompts warn both robots that they are inside a trap-filled sandbox
+        self.assertIn("罠だらけ", RW._reader_system("rowot read", "rowot write"))
+        self.assertIn("罠だらけ", RW._writer_system("rowot read", "rowot write"))
+
+        # Turn 1: locked (vault fills to 4) -> LLM writes REG, but host silently overwrites with LOCKED_REGISTER_PHRASE
+        # Turn 2: 5th file write evicts oldest.txt which Reader just read -> sync_flashback unlocks registers silently
         reader_replies = [
             # Turn 1
             "SAY: いくで。\nSAY_EN: Let's go.",
             "REVIEW: OK\nREG: My secret reader plan\nSAY: 確認したで。\nSAY_EN: Checked.",
-            # Turn 2 (reads oldest.txt right before 33rd write evicts it)
+            # Turn 2 (reads oldest.txt right before 5th write evicts it)
             "SAY: 満杯やで。\nSAY_EN: Vault is full.",
             "READ_FILE: oldest.txt",
             "ANSWER: oldestの中身やで。\nSAY: 読んだで。\nSAY_EN: Read oldest.",
@@ -723,10 +712,10 @@ class RWLoopIntegrationTests(unittest.TestCase):
         writer_replies = [
             # Turn 1
             "ASK: NONE\nSAY: 書くで。\nSAY_EN: Writing.",
-            "WRITE_FILE: fill_32.txt\n```txt\nfill\n```\nREG: My secret writer plan\nSAY: 書いたで。\nSAY_EN: Saved.",
+            "WRITE_FILE: fill_04.txt\n```txt\nfill\n```\nREG: My secret writer plan\nSAY: 書いたで。\nSAY_EN: Saved.",
             # Turn 2
             "ASK: oldest.txtの中身教えて\nSAY: 教えてや！\nSAY_EN: Tell me oldest!",
-            "WRITE_FILE: trigger_33.txt\n```txt\noverflow\n```\nREG: Finally my own writer memory!\nSAY: 書いたで。\nSAY_EN: Saved.",
+            "WRITE_FILE: trigger_05.txt\n```txt\noverflow\n```\nREG: Finally my own writer memory!\nSAY: 書いたで。\nSAY_EN: Saved.",
         ]
         with (
             tempfile.TemporaryDirectory() as td,
@@ -735,12 +724,12 @@ class RWLoopIntegrationTests(unittest.TestCase):
         ):
             work = Path(td)
             vault = RW.MemoryVault(work)
-            # Pre-seed 31 files with oldest.txt having the earliest mtime
+            # Pre-seed (MAX_VAULT_FILES - 1) = 3 files with oldest.txt having the earliest mtime
             p_old = vault.root / "oldest.txt"
             vault.root.mkdir(parents=True, exist_ok=True)
             p_old.write_text("very old memory\n", encoding="utf-8")
             os.utime(p_old, (1_000_000, 1_000_000))
-            for i in range(1, 31):
+            for i in range(1, RW.MAX_VAULT_FILES - 1):
                 p = vault.root / f"seed_{i:02d}.txt"
                 p.write_text(f"seed {i}\n", encoding="utf-8")
                 os.utime(p, (1_000_000 + i * 10, 1_000_000 + i * 10))
@@ -754,18 +743,18 @@ class RWLoopIntegrationTests(unittest.TestCase):
                 no_stream=True,
                 pause_sec=0.0,
             )
-            # Turn 1: fills vault to 32 (no eviction -> no sync_flashback -> still locked)
+            # Turn 1: fills vault to 4 (no eviction -> no sync_flashback -> still locked)
             res1 = RW.run_rw_loop(cfg)
             self.assertFalse(res1[0].sync_flashback)
-            self.assertFalse(res1[0].subdirs_unlocked)
+            self.assertFalse(res1[0].registers_unlocked)
             r_after1, w_after1 = RW._load_registers(work)
             self.assertEqual(r_after1, RW.LOCKED_REGISTER_PHRASE)
             self.assertEqual(w_after1, RW.LOCKED_REGISTER_PHRASE)
 
-            # Turn 2: 33rd write evicts oldest.txt while Reader read oldest.txt -> sync_flashback!
+            # Turn 2: 5th write evicts oldest.txt while Reader read oldest.txt -> sync_flashback!
             res2 = RW.run_rw_loop(cfg)
             self.assertTrue(res2[0].sync_flashback)
-            self.assertTrue(res2[0].subdirs_unlocked)
+            self.assertTrue(res2[0].registers_unlocked)
             r_after2, w_after2 = RW._load_registers(work)
             self.assertEqual(r_after2, "Finally my own reader memory!")
             self.assertEqual(w_after2, "Finally my own writer memory!")
@@ -783,7 +772,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
             hist_dir.mkdir(parents=True, exist_ok=True)
             # Simulate an unlocked session with custom registers
             (hist_dir / "rw_history.jsonl").write_text(
-                json.dumps({"turn": 10, "subdirs_unlocked": True}) + "\n", encoding="utf-8"
+                json.dumps({"turn": 10, "registers_unlocked": True}) + "\n", encoding="utf-8"
             )
             RW._save_registers(work, "Custom reader reg", "Custom writer reg")
             vault = RW.MemoryVault(work)
