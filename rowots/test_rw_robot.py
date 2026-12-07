@@ -607,11 +607,11 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertTrue(any("4 files" in t and "memories:2" in t for t in card_texts))
             self.assertTrue(any("FLASHBACK" in t and "old.txt" in t for t in card_texts))
             # Left column: English ASK, ANSWER, and REVIEW for big-font scrolling
-            self.assertTrue(any(t == "[ASK] Write🤖 -> Read🤖" for t in left_texts))
+            self.assertTrue(any(t == "[ASK] W🤖 -> R🤖" for t in left_texts))
             self.assertTrue(any("How is the memory vault looking?" in t for t in left_texts))
-            self.assertTrue(any(t.startswith("[ANSWER] Read🤖") and "memories/m1.md" in t for t in left_texts))
+            self.assertTrue(any(t.startswith("[ANSWER] R🤖") and "memories/m1.md" in t for t in left_texts))
             self.assertTrue(any("1 file at root and 3 in subfolders!" in t for t in left_texts))
-            self.assertTrue(any(t == "[REVIEW] Read🤖" for t in left_texts))
+            self.assertTrue(any(t == "[REVIEW] R🤖" for t in left_texts))
             self.assertFalse(any("rowot read" in t or "rowot write" in t for t in left_texts))
 
     def test_gist_command_parsing_and_cloud_intervention(self) -> None:
