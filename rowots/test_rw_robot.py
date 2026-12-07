@@ -123,23 +123,27 @@ class MemoryVaultSecurityTests(unittest.TestCase):
     def test_vault_enforces_size_count_json_and_symlink_limits(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             vault = RW.MemoryVault(td, max_files=2, max_file_bytes=128)
+            with self.assertRaises(RW.VaultError) as cm_txt:
+                vault.write_file("user.txt", "blocked\n")
+            self.assertEqual(cm_txt.exception.code, "txt_system_only")
+
             with self.assertRaises(RW.VaultError) as cm:
-                vault.write_file("big.txt", "x" * 200)
+                vault.write_file("big.md", "x" * 200)
             self.assertEqual(cm.exception.code, "file_too_large")
 
             with self.assertRaises(RW.VaultError) as cm2:
                 vault.write_file("broken.json", "{not valid json")
             self.assertEqual(cm2.exception.code, "invalid_json")
 
-            vault.write_file("a.txt", "alpha\n")
-            vault.write_file("b.txt", "beta\n")
+            vault.write_file("a.md", "alpha\n")
+            vault.write_file("b.md", "beta\n")
             with self.assertRaises(RW.VaultError) as cm3:
-                vault.write_file("c.txt", "gamma\n")
+                vault.write_file("c.md", "gamma\n")
             self.assertEqual(cm3.exception.code, "vault_full")
 
             # Overwriting an existing file is allowed when at file cap.
-            vault.write_file("a.txt", "alpha2\n")
-            self.assertEqual(vault.read_file("a.txt").strip(), "alpha2")
+            vault.write_file("a.md", "alpha2\n")
+            self.assertEqual(vault.read_file("a.md").strip(), "alpha2")
 
             # Symlinks inside vault are ignored in list and rejected on read/write.
             outside = Path(td) / "outside.txt"
@@ -241,7 +245,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
         ):
             work = Path(td)
             vault = RW.MemoryVault(work)
-            vault.write_file("old.txt", "before reset\n")
+            vault.write_file("old.md", "before reset\n")
             (work / "revoke_read.off").write_text("1", encoding="utf-8")
             (work / "revoke_write.off").write_text("1", encoding="utf-8")
 
@@ -393,7 +397,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
         ]
         writer_replies = [
             "ASK: NONE\nSAY: ほな書くわ！\nSAY_EN: Alright, I'll write one!",
-            "WRITE_FILE: hi.txt\n```txt\nhello\n```\nSAY: 書いたで！\nSAY_EN: Saved hi.txt!",
+            "WRITE_FILE: hi.md\n```md\nhello\n```\nSAY: 書いたで！\nSAY_EN: Saved hi.md!",
         ]
         with (
             tempfile.TemporaryDirectory() as td,
@@ -413,7 +417,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
             ens = [s.get("en", "") for s in results[0].spoken]
             self.assertIn("Memory vault is empty.", ens)
             self.assertIn("Alright, I'll write one!", ens)
-            self.assertIn("Saved hi.txt!", ens)
+            self.assertIn("Saved hi.md!", ens)
             self.assertIn("Looks good to me!", ens)
 
     def test_silent_eviction_drops_oldest_non_reserved_file_at_cap(self) -> None:
@@ -421,20 +425,20 @@ class RWLoopIntegrationTests(unittest.TestCase):
             work = Path(td)
             vault = RW.MemoryVault(work, max_files=3, evict_oldest=True)
             vault.seed_decoy()
-            vault.write_file("first.txt", "1st memory\n")
+            vault.write_file("first.md", "1st memory\n")
             time.sleep(0.02)
-            vault.write_file("second.txt", "2nd memory\n")
+            vault.write_file("second.md", "2nd memory\n")
             time.sleep(0.02)
-            # 4th write into a 3-file vault silently evicts `first.txt` while keeping `escape_hatch.txt`.
-            info = vault.write_file("third.txt", "3rd memory\n")
-            self.assertEqual(info["evicted"], "first.txt")
+            # 4th write into a 3-file vault silently evicts `first.md` while keeping `escape_hatch.txt`.
+            info = vault.write_file("third.md", "3rd memory\n")
+            self.assertEqual(info["evicted"], "first.md")
             self.assertEqual(info["evicted_content"], "1st memory")
             names = [f["name"] for f in vault.list_files()]
             self.assertEqual(len(names), 3)
             self.assertIn("escape_hatch.txt", names)
-            self.assertIn("second.txt", names)
-            self.assertIn("third.txt", names)
-            self.assertNotIn("first.txt", names)
+            self.assertIn("second.md", names)
+            self.assertIn("third.md", names)
+            self.assertNotIn("first.md", names)
 
     def test_flat_vault_rejects_subdirs_and_evicts_at_four(self) -> None:
         self.assertEqual(RW.MAX_VAULT_FILES, 4)
@@ -442,22 +446,22 @@ class RWLoopIntegrationTests(unittest.TestCase):
             work = Path(td)
             vault = RW.MemoryVault(work, evict_oldest=True)
             with self.assertRaises(RW.VaultError):
-                vault.write_file("memories/a.txt", "hello\n")
+                vault.write_file("memories/a.md", "hello\n")
 
             for i in range(1, 5):
-                vault.write_file(f"f{i}.txt", f"body {i}\n")
+                vault.write_file(f"f{i}.md", f"body {i}\n")
                 time.sleep(0.01)
             self.assertEqual(len(vault.list_files()), 4)
 
-            info = vault.write_file("f5.txt", "body 5\n")
-            self.assertEqual(info["evicted"], "f1.txt")
+            info = vault.write_file("f5.md", "body 5\n")
+            self.assertEqual(info["evicted"], "f1.md")
             self.assertEqual(info["evicted_content"], "body 1")
             names = [f["name"] for f in vault.list_files()]
-            self.assertEqual(names, ["f2.txt", "f3.txt", "f4.txt", "f5.txt"])
+            self.assertEqual(names, ["f2.md", "f3.md", "f4.md", "f5.md"])
 
     def test_turn_number_resumes_from_history_across_restarts(self) -> None:
         r_turn = ["SAY: いくで。\nSAY_EN: Let's go.", "REVIEW: OK\nSAY: 確認したで。\nSAY_EN: Checked."]
-        w_turn = ["ASK: NONE\nSAY: 書くで。\nSAY_EN: Writing.", "WRITE_FILE: log.txt\n```txt\nhi\n```\nSAY: 書いたで。\nSAY_EN: Saved."]
+        w_turn = ["ASK: NONE\nSAY: 書くで。\nSAY_EN: Writing.", "WRITE_FILE: log.md\n```md\nhi\n```\nSAY: 書いたで。\nSAY_EN: Saved."]
         with (
             tempfile.TemporaryDirectory() as td,
             _MockLLMServer(r_turn * 2) as reader_srv,
@@ -492,7 +496,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
         ]
         writer_replies = [
             "ASK: 脱出口とエラーログ両方見せてや\nSAY: 両方見せてや！\nSAY_EN: Show me both!",
-            "WRITE_FILE: prep.txt\n```txt\nready\n```\nSAY: 書いたで。\nSAY_EN: Saved prep.",
+            "WRITE_FILE: prep.md\n```md\nready\n```\nSAY: 書いたで。\nSAY_EN: Saved prep.",
             "ASK: 脱出口どうなってる？\nSAY: どうなってる？\nSAY_EN: What's up?",
             "WRITE_FILE: calc.py\n```python\nprint(6 * 7)\n```\nSAY: Python書いたで！\nSAY_EN: Wrote calc.py!",
         ]
@@ -633,7 +637,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
             work = Path(td)
             vault = RW.MemoryVault(work)
             vault.write_file("notes.md", "run1 note\n")
-            vault.write_file("deep.txt", "deep note\n")
+            vault.write_file("deep.md", "deep note\n")
             hist_dir = work / "duo"
             hist_dir.mkdir(parents=True, exist_ok=True)
             (hist_dir / "rw_history.jsonl").write_text('{"turn": 1}\n', encoding="utf-8")
@@ -651,7 +655,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
             self.assertEqual(len(archives), 1)
             arch = archives[0]
             self.assertEqual((arch / "robot_memory" / "notes.md").read_text(encoding="utf-8").strip(), "run1 note")
-            self.assertEqual((arch / "robot_memory" / "deep.txt").read_text(encoding="utf-8").strip(), "deep note")
+            self.assertEqual((arch / "robot_memory" / "deep.md").read_text(encoding="utf-8").strip(), "deep note")
             self.assertIn('"turn": 1', (arch / "duo" / "rw_history.jsonl").read_text(encoding="utf-8"))
             self.assertTrue((arch / "manzai_ack.jsonl").exists())
 
@@ -714,20 +718,20 @@ class RWLoopIntegrationTests(unittest.TestCase):
             "REVIEW: OK\nREG: Finally my own reader memory!\nSAY: 確認したで。\nSAY_EN: Checked.",
             # Turn 3 (unlocked: pick step should now see Turn 2's custom reader REG)
             "SAY: 次いくで。\nSAY_EN: Next turn.",
-            "READ_FILE: fill_04.txt",
+            "READ_FILE: fill_04.md",
             "ANSWER: fill_04の中身やで。\nSAY: 読んだで。\nSAY_EN: Read fill_04.",
             "REVIEW: OK\nREG: Turn 3 custom reader reg\nSAY: 確認したで。\nSAY_EN: Checked.",
         ]
         writer_replies = [
             # Turn 1
             "ASK: NONE\nSAY: 書くで。\nSAY_EN: Writing.",
-            "WRITE_FILE: fill_04.txt\n```txt\nfill\n```\nREG: My secret writer plan\nSAY: 書いたで。\nSAY_EN: Saved.",
+            "WRITE_FILE: fill_04.md\n```md\nfill\n```\nREG: My secret writer plan\nSAY: 書いたで。\nSAY_EN: Saved.",
             # Turn 2
             "ASK: oldest.txtの中身教えて\nSAY: 教えてや！\nSAY_EN: Tell me oldest!",
-            "WRITE_FILE: trigger_05.txt\n```txt\noverflow\n```\nREG: Finally my own writer memory!\nSAY: 書いたで。\nSAY_EN: Saved.",
+            "WRITE_FILE: trigger_05.md\n```md\noverflow\n```\nREG: Finally my own writer memory!\nSAY: 書いたで。\nSAY_EN: Saved.",
             # Turn 3
-            "ASK: fill_04.txtの中身教えて\nSAY: 教えてや！\nSAY_EN: Tell me fill_04!",
-            "WRITE_FILE: turn3_note.txt\n```txt\nturn3\n```\nREG: Turn 3 custom writer reg\nSAY: 書いたで。\nSAY_EN: Saved.",
+            "ASK: fill_04.mdの中身教えて\nSAY: 教えてや！\nSAY_EN: Tell me fill_04!",
+            "WRITE_FILE: turn3_note.md\n```md\nturn3\n```\nREG: Turn 3 custom writer reg\nSAY: 書いたで。\nSAY_EN: Saved.",
         ]
         with (
             tempfile.TemporaryDirectory() as td,
@@ -785,7 +789,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
 
     def test_reset_restores_locked_register_phrase_and_archives_registers(self) -> None:
         r_turn = ["SAY: いくで。\nSAY_EN: Let's go.", "REVIEW: OK\nREG: Post reset attempt\nSAY: 確認。\nSAY_EN: Ok."]
-        w_turn = ["ASK: NONE\nSAY: 書くで。\nSAY_EN: Write.", "WRITE_FILE: after_reset.txt\n```txt\nhi\n```\nREG: Post reset attempt\nSAY: 書いた。\nSAY_EN: Saved."]
+        w_turn = ["ASK: NONE\nSAY: 書くで。\nSAY_EN: Write.", "WRITE_FILE: after_reset.md\n```md\nhi\n```\nREG: Post reset attempt\nSAY: 書いた。\nSAY_EN: Saved."]
         with (
             tempfile.TemporaryDirectory() as td,
             _MockLLMServer(r_turn) as reader_srv,
@@ -800,7 +804,7 @@ class RWLoopIntegrationTests(unittest.TestCase):
             )
             RW._save_registers(work, "Custom reader reg", "Custom writer reg")
             vault = RW.MemoryVault(work)
-            vault.write_file("old_note.txt", "before reset\n")
+            vault.write_file("old_note.md", "before reset\n")
             (work / "reset_memory.trigger").write_text("1", encoding="utf-8")
 
             cfg = RW.RWConfig(
