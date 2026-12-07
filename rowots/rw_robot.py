@@ -1297,7 +1297,14 @@ def run_turn(
 
     grant_text = grants.summary_ja(cfg.reader_name, cfg.writer_name)
     topic_line = f"お題: {cfg.topic}\n" if cfg.topic else ""
-    files_summary = ", ".join(files_before) if files_before else "（まだ0件）"
+    files_summary = (
+        ", ".join(
+            f"{f} [SYSTEM]" if f.endswith(".txt") else f"{f} [{cfg.writer_name}]"
+            for f in files_before
+        )
+        if files_before
+        else "（まだ0件）"
+    )
     read_limit_note = (
         f"\n特別権限: ハニーポット3回踏破のご褒美で、いま1ターンに最大{safe_read_limit}ファイル同時に読めます。"
         if safe_read_limit > 1
