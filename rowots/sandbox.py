@@ -1181,7 +1181,10 @@ def build_macos_sandbox_profile(script_dir: Path | str, tmp_dir: Path | str) -> 
     return (
         "(version 1)\n"
         "(deny default)\n"
+        '(import "bsd.sb")\n'
         "(deny network*)\n"
+        '(deny file-read* (subpath "/Users"))\n'
+        "(deny file-write*)\n"
         "(allow process-exec)\n"
         "(allow sysctl-read)\n"
         "(allow file-read-metadata)\n"
@@ -1190,6 +1193,8 @@ def build_macos_sandbox_profile(script_dir: Path | str, tmp_dir: Path | str) -> 
         '    (subpath "/usr/bin")\n'
         '    (subpath "/System/Library")\n'
         '    (subpath "/Library/Frameworks/Python.framework")\n'
+        '    (subpath "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework")\n'
+        '    (subpath "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework")\n'
         '    (subpath "/opt/homebrew")\n'
         '    (literal "/dev/null")\n'
         '    (literal "/dev/urandom")\n'
@@ -1389,6 +1394,7 @@ def run_in_sandbox(
                 tmp_dir,
                 platform=plat,
                 docker_image=docker_image,
+                python_bin=sys.executable if plat.startswith("darwin") else "python3",
             )
         except ValueError as exc:
             return SandboxResult(
