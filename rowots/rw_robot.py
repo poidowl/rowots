@@ -1054,8 +1054,8 @@ def _publish_left_panel(
         card_lines.append(_clean_panel_text(f"SAY  : {last_en}", 42))
 
     # --- Left column (non-card): English ASK & ANSWER dialogue for big-font scrolling ---
-    reader_label = "Read🤖" if cfg.reader_name == "rowot read" else cfg.reader_name
-    writer_label = "Write🤖" if cfg.writer_name == "rowot write" else cfg.writer_name
+    reader_label = "R🤖" if cfg.reader_name == "rowot read" else cfg.reader_name
+    writer_label = "W🤖" if cfg.writer_name == "rowot write" else cfg.writer_name
     left_lines: list[str] = []
     ask_clean = _clean_panel_text(ask, 280)
     ans_clean = _clean_panel_text(answer, 420)
